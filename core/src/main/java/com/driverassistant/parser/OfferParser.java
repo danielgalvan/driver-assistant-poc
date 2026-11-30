@@ -249,7 +249,8 @@ public final class OfferParser {
         unavailable.removeAll(found);
         addTrace(trace, "parser_result=accepted; found=" + String.join(",", found)
                 + "; unavailable=" + String.join(",", unavailable));
-        return new OfferParseResult(offer, null, found, unavailable, trace);
+        return new OfferParseResult(offer, null, found, unavailable, trace,
+                OfferContextEvidence.fromAcceptedParse(explicitOffer, structuredOfferCard, found));
     }
 
     private static Double findOfferAmount(String joinedText, List<String> lines,

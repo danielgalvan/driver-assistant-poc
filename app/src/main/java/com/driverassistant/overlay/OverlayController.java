@@ -47,6 +47,7 @@ public final class OverlayController {
     private long currentDisplayStartedAt;
     private TripOffer currentOffer;
     private boolean currentSimulated;
+    private String currentCorrelationId;
 
     public OverlayController(AccessibilityService service) {
         this.service = service;
@@ -56,15 +57,22 @@ public final class OverlayController {
 
     public void show(TripOffer offer, RideMetrics metrics, ClassificationResult classification,
                      long sessionId, boolean simulated) {
+        show(offer, metrics, classification, sessionId, simulated, null);
+    }
+
+    public void show(TripOffer offer, RideMetrics metrics, ClassificationResult classification,
+                     long sessionId, boolean simulated, String correlationId) {
         recordCapture("OVERLAY_SHOW_REQUESTED", offer, sessionId, simulated,
-                "overlay_enabled=" + (config.overlayEnabled() || simulated));
+                "overlay_enabled=" + (config.overlayEnabled() || simulated), -1, correlationId);
         if (!config.overlayEnabled() && !simulated) {
-            recordCapture("OVERLAY_SHOW_SUPPRESSED", offer, sessionId, simulated, "reason=overlay_disabled");
+            recordCapture("OVERLAY_SHOW_SUPPRESSED", offer, sessionId, simulated,
+                    "reason=overlay_disabled", -1, correlationId);
             hide("overlay_disabled");
             return;
         }
         long requestedAt = android.os.SystemClock.uptimeMillis();
-        handler.post(() -> showOnMainThread(offer, metrics, classification, sessionId, simulated, requestedAt));
+        handler.post(() -> showOnMainThread(offer, metrics, classification, sessionId, simulated,
+                requestedAt, correlationId));
     }
 
     public void hide() {
@@ -113,7 +121,7 @@ public final class OverlayController {
 
     private void showOnMainThread(TripOffer offer, RideMetrics metrics,
                                   ClassificationResult classification, long sessionId, boolean simulated,
-                                  long requestedAt) {
+                                  long requestedAt, String correlationId) {
         try {
             long now = android.os.SystemClock.uptimeMillis();
             long durationMillis = config.overlayDurationSeconds() * 1000L;
@@ -137,7 +145,8 @@ public final class OverlayController {
                         "reason=new_offer_session", visibleDurationMillis());
             }
             if (decision == OverlaySessionPolicy.Decision.DUPLICATE) {
-                recordCapture("OVERLAY_SHOW_SUPPRESSED", offer, sessionId, simulated, "reason=duplicate");
+                recordCapture("OVERLAY_SHOW_SUPPRESSED", offer, sessionId, simulated,
+                        "reason=duplicate", -1, correlationId);
                 return;
             }
             if (card == null) {
@@ -153,6 +162,7 @@ public final class OverlayController {
             }
             currentOffer = offer;
             currentSimulated = simulated;
+            currentCorrelationId = correlationId;
             WindowManager.LayoutParams params = layoutParams();
             if (card.getParent() == null) windowManager.addView(card, params);
             else windowManager.updateViewLayout(card, params);
@@ -168,12 +178,12 @@ public final class OverlayController {
             recordCapture(decision == OverlaySessionPolicy.Decision.NEW_SESSION
                     ? "OVERLAY_SHOWN" : "OVERLAY_UPDATED", offer, sessionId, simulated,
                     "decision=" + decision + "; visible=" + visible + "; main_queue_ms="
-                            + Math.max(0, android.os.SystemClock.uptimeMillis() - requestedAt));
+                            + Math.max(0, android.os.SystemClock.uptimeMillis() - requestedAt), -1, correlationId);
         } catch (RuntimeException exception) {
             DiagnosticLogStore.record(service, "DA_OVERLAY", "OVERLAY_ERROR",
                     "exception=" + exception.getClass().getSimpleName());
             recordCapture("OVERLAY_ERROR", offer, sessionId, simulated,
-                    "exception=" + exception.getClass().getSimpleName());
+                    "exception=" + exception.getClass().getSimpleName(), -1, correlationId);
             boolean wasVisible = visible;
             TripOffer displayedOffer = currentOffer;
             long displayedSessionId = currentSessionId;
@@ -464,9 +474,15 @@ public final class OverlayController {
 
     private void recordCapture(String kind, TripOffer offer, long sessionId, boolean simulated,
                                String reason, long visibleDurationMillis) {
+        recordCapture(kind, offer, sessionId, simulated, reason, visibleDurationMillis, currentCorrelationId);
+    }
+
+    private void recordCapture(String kind, TripOffer offer, long sessionId, boolean simulated,
+                               String reason, long visibleDurationMillis, String correlationId) {
         DiagnosticCaptureStore store = DiagnosticCaptureStore.get(service);
         if (!store.isActive()) return;
         store.record(kind, DiagnosticCaptureStore.object(
+                "correlation_id", correlationId,
                 "session_id", sessionId, "offer_session_id", sessionId,
                 "simulated", simulated, "reason", reason,
                 "visible_duration_ms", visibleDurationMillis < 0 ? null : visibleDurationMillis,

@@ -30,11 +30,13 @@ import com.driverassistant.lifecycle.OfferLifecycleEvent;
 import com.driverassistant.lifecycle.OfferLifecycleMachine;
 import com.driverassistant.lifecycle.OfferLifecycleState;
 import com.driverassistant.lifecycle.UberPageContextDetector;
+import com.driverassistant.lifecycle.UberPageContextTracker;
 import com.driverassistant.diagnostics.BoundedEventQueue;
 import com.driverassistant.diagnostics.ForegroundPollPolicy;
 import com.driverassistant.overlay.OverlayController;
 import com.driverassistant.parser.AccessibilityNode;
 import com.driverassistant.parser.OfferParseResult;
+import com.driverassistant.parser.OfferContextEvidence;
 import com.driverassistant.parser.OfferParser;
 import com.driverassistant.util.DiagnosticLogStore;
 import com.driverassistant.util.DiagnosticCaptureStore;
@@ -74,6 +76,7 @@ public final class UberAccessibilityService extends AccessibilityService {
     private final Runnable interruptRecovery = () -> recoverFromInterrupt("scheduled_recovery");
     private final OfferParser parser = new OfferParser();
     private final UberPageContextDetector pageContextDetector = new UberPageContextDetector();
+    private final UberPageContextTracker pageContextTracker = new UberPageContextTracker();
     private final AccessibilityTreeReader treeReader = new AccessibilityTreeReader();
     private final OfferCaptureCoordinator captureCoordinator = new OfferCaptureCoordinator();
     private final VisualOfferDetector visualOfferDetector = new VisualOfferDetector();
@@ -91,6 +94,7 @@ public final class UberAccessibilityService extends AccessibilityService {
     private HandlerThread analysisThread;
     private Handler analysisHandler;
     private volatile TripOffer activeOfferSnapshot;
+    private volatile OfferContextEvidence activeOfferEvidence = OfferContextEvidence.none();
     private volatile UberPageContextDetector.Page uberPageContext = UberPageContextDetector.Page.UNKNOWN;
     private volatile long simulationEpoch;
     private volatile boolean paused;
@@ -247,6 +251,7 @@ public final class UberAccessibilityService extends AccessibilityService {
             service.visualCaptureGeneration.incrementAndGet();
             if (service.screenshotCaptureSource != null) service.screenshotCaptureSource.cancelPending();
             service.disableLifecycle("monitoring_disabled");
+            service.invalidatePageContext("monitoring_disabled");
             if (service.overlay != null) service.overlay.hide("monitoring_disabled");
         } else {
             service.startForegroundWatch();
@@ -290,6 +295,8 @@ public final class UberAccessibilityService extends AccessibilityService {
         activeService = this;
         connected = true;
         uberPageContext = UberPageContextDetector.Page.UNKNOWN;
+        pageContextTracker.reset("service_connected");
+        activeOfferEvidence = OfferContextEvidence.none();
         config = new ConfigRepository(this);
         captureStore = DiagnosticCaptureStore.get(this);
         overlay = new OverlayController(this);
@@ -333,6 +340,7 @@ public final class UberAccessibilityService extends AccessibilityService {
                 DiagnosticLogStore.markUberEvent(this, Integer.toString(eventType));
                 DiagnosticLogStore.record(this, "DA_ACCESSIBILITY", "UBER_EVENT", "type=" + eventType);
                 disableLifecycleOnAnalysis("monitoring_disabled");
+                invalidatePageContext("monitoring_disabled");
             });
             if (overlay != null) overlay.hide("monitoring_disabled");
             return;
@@ -494,10 +502,12 @@ public final class UberAccessibilityService extends AccessibilityService {
         OfferCaptureStrategy strategy = config.offerCaptureStrategy();
         if (!request.snapshot.isEmpty()) {
             updateUberPageContext(request.snapshot, source,
-                    request.foregroundPoll && (request.windowActive || request.windowFocused));
+                    request.foregroundPoll && (request.windowActive || request.windowFocused), request.windowId,
+                    request.captureFinishedAt);
         }
         if (!monitoringEnabled && !captureActive) {
             disableLifecycleOnAnalysis("monitoring_disabled");
+            invalidatePageContext("monitoring_disabled");
             hideOverlay("monitoring_disabled");
             return null;
         }
@@ -557,7 +567,10 @@ public final class UberAccessibilityService extends AccessibilityService {
                         "snapshot_origin", source, "node_count", request.snapshot.size()));
                 return result;
             }
-            if (applyLifecycle && result != null && result.accepted()) applyOfferResult(result, startedAt, source);
+            if (applyLifecycle && result != null && result.accepted()) {
+                applyOfferResult(result, startedAt, source, request.windowId,
+                        "event:" + request.windowId + ":" + request.startedAt);
+            }
             else if (applyLifecycle && request.authoritativeWindowSnapshot && result != null) {
                 processMissing(result.rejectionReason(), startedAt);
             }
@@ -586,6 +599,7 @@ public final class UberAccessibilityService extends AccessibilityService {
     @Override
     public void onInterrupt() {
         paused = true;
+        invalidatePageContext("service_interrupted");
         visualCaptureGeneration.incrementAndGet();
         if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
         stopForegroundWatch();
@@ -601,6 +615,7 @@ public final class UberAccessibilityService extends AccessibilityService {
     @Override
     public void onDestroy() {
         shuttingDown = true;
+        invalidatePageContext("service_disconnected");
         mainHandler.removeCallbacks(interruptRecovery);
         visualCaptureGeneration.incrementAndGet();
         if (screenshotCaptureSource != null) screenshotCaptureSource.close();
@@ -764,14 +779,16 @@ public final class UberAccessibilityService extends AccessibilityService {
         long now = SystemClock.elapsedRealtime();
         if (!isCurrentVisualRequest(generation, requestedAt, capture.windowId, capture.windowSpecific)) {
             recordVisualEvent("OCR_RESULT_DISCARDED", DiagnosticCaptureStore.object(
-                    "capture_id", requestId, "reason", "stale_or_uber_window_changed",
+                    "capture_id", requestId, "correlation_id", "capture:" + requestId,
+                    "reason", "stale_or_uber_window_changed",
                     "capture_to_result_ms", Math.max(0, now - capturedAt),
                     "ocr_processing_ms", recognition.processingMillis()));
             return;
         }
 
         recordVisualEvent("OCR_RECOGNITION", DiagnosticCaptureStore.object(
-                "capture_id", requestId, "window_id", capture.windowId,
+                "capture_id", requestId, "correlation_id", "capture:" + requestId,
+                "window_id", capture.windowId,
                 "image_width", recognition.imageWidth(), "image_height", recognition.imageHeight(),
                 "block_count", recognition.blocks().size(), "line_count", recognition.lines().size(),
                 "capture_ms", capture.captureMillis, "processing_ms", recognition.processingMillis(),
@@ -799,7 +816,8 @@ public final class UberAccessibilityService extends AccessibilityService {
             ocrRejection = candidate.rejectionReason();
         }
         recordVisualEvent("OCR_OFFER_DETECTION", DiagnosticCaptureStore.object(
-                "capture_id", requestId, "candidate_found", ocrResult != null && ocrResult.accepted(),
+                "capture_id", requestId, "correlation_id", "capture:" + requestId,
+                "candidate_found", ocrResult != null && ocrResult.accepted(),
                 "candidate_region_count", detection.regions().stream().filter(VisualOfferDetector.Region::offerLike).count(),
                 "regions", regions, "rejection_reason", ocrRejection,
                 "parser_validation_trace", ocrResult == null ? new JSONArray()
@@ -831,6 +849,7 @@ public final class UberAccessibilityService extends AccessibilityService {
         boolean divergent = reconciliation.status() == OfferCaptureCoordinator.Status.DIVERGENT;
         recordVisualEvent(divergent ? "OFFER_SOURCE_DIVERGENCE" : "OFFER_CAPTURE_COMPARISON",
                 DiagnosticCaptureStore.object("capture_id", requestId, "strategy", strategy.name(),
+                        "correlation_id", "capture:" + requestId,
                         "accessibility_accepted", accessibilityOffer != null,
                         "accessibility_rejection", accessibilityResult == null ? null : accessibilityResult.rejectionReason(),
                         "ocr_accepted", ocrOffer != null, "ocr_rejection", ocrRejection,
@@ -841,7 +860,8 @@ public final class UberAccessibilityService extends AccessibilityService {
                         "offer_to_result_ms", Math.max(0, now - sourceStartedAt)));
         if (fieldConflicts.length() > 0) {
             recordVisualEvent("OFFER_FIELD_DIVERGENCE", DiagnosticCaptureStore.object(
-                    "capture_id", requestId, "field_conflicts", fieldConflicts,
+                    "capture_id", requestId, "correlation_id", "capture:" + requestId,
+                    "field_conflicts", fieldConflicts,
                     "decision", "keep_accessibility_value_until_repeated_ocr_value"));
         }
 
@@ -853,16 +873,38 @@ public final class UberAccessibilityService extends AccessibilityService {
 
         TripOffer selected = reconciliation.offer();
         if (selected != null && !divergent) {
-            applyOffer(selected, sourceStartedAt, strategy == OfferCaptureStrategy.COMPARATIVE
-                    && accessibilityOffer != null ? "screenshot_ocr_merged" : "screenshot_ocr");
+            OfferContextEvidence contextEvidence = OfferContextEvidence.none();
+            if (accessibilityResult != null && accessibilityResult.accepted()) {
+                contextEvidence = contextEvidence.merge(accessibilityResult.contextEvidence());
+            }
+            if (ocrResult != null && ocrResult.accepted()) {
+                contextEvidence = contextEvidence.merge(ocrResult.contextEvidence());
+            }
+            String origin = strategy == OfferCaptureStrategy.COMPARATIVE && accessibilityOffer != null
+                    ? "screenshot_ocr_merged" : "screenshot_ocr";
+            OfferApplicationResult application = applyOffer(selected, contextEvidence, sourceStartedAt,
+                    origin, capture.windowId, "capture:" + requestId);
+            recordVisualEvent("OFFER_APPLICATION_DECISION", DiagnosticCaptureStore.object(
+                    "capture_id", requestId, "correlation_id", "capture:" + requestId,
+                    "context_authorized", application.contextAuthorized,
+                    "lifecycle_transitioned", application.lifecycleTransitioned,
+                    "overlay_requested", application.overlayRequested,
+                    "reason", application.reason));
+            boolean overlayRequested = application.overlayRequested;
+            recordVisualEvent("OCR_PROCESSING_COMPLETE", DiagnosticCaptureStore.object(
+                    "capture_id", requestId, "capture_ms", capture.captureMillis,
+                    "ocr_ms", recognition.processingMillis(), "total_ms", Math.max(0, now - requestedAt),
+                    "candidate_selected", true, "overlay_visible", overlay != null && overlay.isVisible(),
+                    "overlay_requested", overlayRequested));
+            return;
         } else if (authoritative && accessibilityOffer == null) {
             processMissing("ocr_" + (ocrRejection == null ? "offer_unconfirmed" : safeReason(ocrRejection)), sourceStartedAt);
         }
         recordVisualEvent("OCR_PROCESSING_COMPLETE", DiagnosticCaptureStore.object(
                 "capture_id", requestId, "capture_ms", capture.captureMillis,
                 "ocr_ms", recognition.processingMillis(), "total_ms", Math.max(0, now - requestedAt),
-                "overlay_visible", overlay != null && overlay.isVisible(),
-                "overlay_requested", selected != null));
+                "candidate_selected", selected != null, "context_authorized", false,
+                "overlay_visible", overlay != null && overlay.isVisible(), "overlay_requested", false));
     }
 
     private static JSONObject visualRegionDiagnostic(VisualOfferDetector.Region region) {
@@ -948,74 +990,108 @@ public final class UberAccessibilityService extends AccessibilityService {
         }
     }
 
-    private void applyOfferResult(OfferParseResult result, long startedAt, String snapshotOrigin) {
+    private OfferApplicationResult applyOfferResult(OfferParseResult result, long startedAt,
+                                                     String snapshotOrigin, int windowId,
+                                                     String correlationId) {
         if (result == null || !result.accepted()) {
             processMissing(result == null ? "parser_unavailable" : result.rejectionReason(), startedAt);
-            return;
+            return OfferApplicationResult.rejected("parser_did_not_accept_candidate");
         }
-        applyOffer(result.offer(), startedAt, snapshotOrigin);
+        return applyOffer(result.offer(), result.contextEvidence(), startedAt,
+                snapshotOrigin, windowId, correlationId);
     }
 
     private void updateUberPageContext(List<AccessibilityNode> snapshot, String source,
-                                       boolean authoritativeForegroundSnapshot) {
+                                       boolean authoritativeForegroundSnapshot, int windowId,
+                                       long observedAt) {
         UberPageContextDetector.Page detected = pageContextDetector.detect(snapshot);
-        if (detected == UberPageContextDetector.Page.UNKNOWN && !authoritativeForegroundSnapshot) return;
+        long now = observedAt > 0 ? observedAt : SystemClock.elapsedRealtime();
+        pageContextTracker.observeUberWindow(windowId, now);
         UberPageContextDetector.Page previous = uberPageContext;
-        if (previous == detected) return;
-        uberPageContext = detected;
-        String reason = detected == UberPageContextDetector.Page.HOME
-                ? "selected_home_tab" : detected == UberPageContextDetector.Page.OTHER
+        UberPageContextTracker.PageObservation observation = pageContextTracker.observePage(detected, windowId, now);
+        UberPageContextDetector.Page currentObserved = observation.observed();
+        uberPageContext = currentObserved;
+        String reason = currentObserved == UberPageContextDetector.Page.HOME
+                ? "selected_home_tab" : currentObserved == UberPageContextDetector.Page.OTHER
                 ? "selected_non_home_tab" : "home_tab_unconfirmed";
-        DiagnosticLogStore.record(this, "DA_PAGE", "UBER_PAGE_CONTEXT",
-                "page=" + detected.name() + "; reason=" + reason + "; source=" + safeReason(source));
-        if (captureStore != null && captureStore.isActive()) {
-            captureStore.record("UBER_PAGE_CONTEXT", DiagnosticCaptureStore.object(
-                    "from", previous.name(), "to", detected.name(), "reason", reason,
-                    "source", source, "authoritative_foreground_snapshot", authoritativeForegroundSnapshot));
+        if (previous != currentObserved) {
+            DiagnosticLogStore.record(this, "DA_PAGE", "UBER_PAGE_CONTEXT",
+                    "page=" + currentObserved.name() + "; effective=" + observation.effective().name()
+                            + "; reason=" + reason + "; source=" + safeReason(source));
+            if (captureStore != null && captureStore.isActive()) {
+                captureStore.record("UBER_PAGE_CONTEXT", DiagnosticCaptureStore.object(
+                        "from", previous.name(), "observed", currentObserved.name(),
+                        "last_confirmed", observation.lastConfirmed().name(),
+                        "effective", observation.effective().name(), "reason", reason,
+                        "source", source, "window_id", windowId,
+                        "authoritative_foreground_snapshot", authoritativeForegroundSnapshot,
+                        "invalidation_reason", observation.invalidationReason()));
+            }
         }
-        if (detected != UberPageContextDetector.Page.HOME) {
+        if (currentObserved == UberPageContextDetector.Page.OTHER
+                && previous != UberPageContextDetector.Page.OTHER) {
+            recordPageContextInvalidation("selected_non_home_tab", source);
             visualCaptureGeneration.incrementAndGet();
             if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
-            disableLifecycleOnAnalysis("uber_page_" + detected.name().toLowerCase(java.util.Locale.ROOT));
+            activeOfferEvidence = OfferContextEvidence.none();
+            disableLifecycleOnAnalysis("uber_page_other");
             hideOverlay("uber_page_not_home");
+        } else if (currentObserved == UberPageContextDetector.Page.HOME && previous != currentObserved
+                && config != null && config.monitoringEnabled()) {
+            requestForegroundPollSoon();
         }
     }
 
-    private void applyOffer(TripOffer newOffer, long startedAt, String snapshotOrigin) {
-        if (newOffer == null || lifecycle == null || config == null || !config.monitoringEnabled()) return;
-        if (uberPageContext != UberPageContextDetector.Page.HOME) {
-            long now = SystemClock.elapsedRealtime();
+    private OfferApplicationResult applyOffer(TripOffer newOffer, OfferContextEvidence evidence,
+                                               long startedAt, String snapshotOrigin,
+                                               int windowId, String correlationId) {
+        String correlation = correlationId == null ? "offer:" + windowId + ":" + startedAt : correlationId;
+        if (newOffer == null || lifecycle == null || config == null || !config.monitoringEnabled()) {
+            return OfferApplicationResult.rejected("monitoring_or_service_not_ready");
+        }
+        long now = SystemClock.elapsedRealtime();
+        UberPageContextTracker.AuthorizationDecision pageDecision =
+                pageContextTracker.authorize(evidence, now, windowId);
+        recordPageContextDecision(pageDecision, snapshotOrigin, correlation);
+        if (!pageDecision.allowed()) {
             if (now - lastPageSuppressionDiagnosticAt >= 5_000) {
                 if (captureStore != null && captureStore.isActive()) {
                     captureStore.record("OFFER_SUPPRESSED_PAGE_CONTEXT", DiagnosticCaptureStore.object(
-                            "page", uberPageContext.name(), "snapshot_origin", snapshotOrigin,
-                            "reason", "uber_home_tab_not_confirmed"));
+                            "correlation_id", correlation, "observed", pageDecision.observed().name(),
+                            "last_confirmed", pageDecision.lastConfirmed().name(),
+                            "effective", pageDecision.effective().name(), "snapshot_origin", snapshotOrigin,
+                            "reason", pageDecision.reason(), "evidence_fields", pageDecision.evidenceFields()));
                 }
                 DiagnosticLogStore.record(this, "DA_OFFER", "OFFER_SUPPRESSED_PAGE_CONTEXT",
-                        "page=" + uberPageContext.name() + "; source=" + safeReason(snapshotOrigin));
+                        "page=" + pageDecision.effective().name() + "; reason=" + safeReason(pageDecision.reason())
+                                + "; source=" + safeReason(snapshotOrigin));
                 lastPageSuppressionDiagnosticAt = now;
             }
-            if (overlay != null && overlay.isVisible()) hideOverlay("uber_page_not_home");
-            return;
+            if (overlay != null && overlay.isVisible()
+                    && pageDecision.effective() == UberPageContextDetector.Page.OTHER) {
+                hideOverlay("uber_page_not_home");
+            }
+            return OfferApplicationResult.blocked(pageDecision.reason());
         }
         OfferLifecycleMachine.ObservationSource observationSource = observationSource(snapshotOrigin);
         OfferLifecycleEvent transition = lifecycle.observe(Optional.of(newOffer), SystemClock.uptimeMillis(),
                 observationSource);
-        recordLifecycle(transition, transition.offer());
-        recordFieldDecisions(transition, observationSource, snapshotOrigin);
+        recordLifecycle(transition, transition.offer(), correlation);
+        recordFieldDecisions(transition, observationSource, snapshotOrigin, correlation);
         if (!transition.transitioned()) {
             if (overlay != null) overlay.keepAlive(transition.sessionId());
             DiagnosticLogStore.recordProcessingTime(this, SystemClock.elapsedRealtime() - startedAt);
-            return;
+            return new OfferApplicationResult(true, false, false, "duplicate_or_unchanged_offer");
         }
         logTransition(transition);
         if (transition.state() == OfferLifecycleState.OFFER_DISAPPEARED) {
             activeOfferSnapshot = null;
+            activeOfferEvidence = OfferContextEvidence.none();
             visualCaptureGeneration.incrementAndGet();
             if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
             hideOverlay("offer_disappeared");
             DiagnosticLogStore.recordProcessingTime(this, SystemClock.elapsedRealtime() - startedAt);
-            return;
+            return new OfferApplicationResult(true, true, false, "offer_disappeared");
         }
 
         TripOffer offer = transition.offer();
@@ -1023,6 +1099,7 @@ public final class UberAccessibilityService extends AccessibilityService {
         ClassificationResult classification = classificationService.classify(
                 metrics, offer.passengerRating(), config.loadThresholds());
         activeOfferSnapshot = offer;
+        activeOfferEvidence = activeOfferEvidence.merge(evidence);
         if (transition.state() == OfferLifecycleState.OFFER_DETECTED) {
             DiagnosticLogStore.recordOffer(this, offer, metrics, classification.incomplete());
             startForegroundWatch();
@@ -1036,15 +1113,67 @@ public final class UberAccessibilityService extends AccessibilityService {
         if (overlay == null) overlay = new OverlayController(this);
         simulationEpoch++;
         long overlayRequestedAt = SystemClock.elapsedRealtime();
-        overlay.show(offer, metrics, classification, transition.sessionId(), false);
+        overlay.show(offer, metrics, classification, transition.sessionId(), false, correlation);
         if (captureStore != null && captureStore.isActive()) {
             captureStore.record("OFFER_TO_OVERLAY_REQUEST", DiagnosticCaptureStore.object(
+                    "correlation_id", correlation,
                     "offer_session_id", transition.sessionId(),
                     "snapshot_origin", snapshotOrigin, "event_received_elapsed_ms", startedAt,
                     "overlay_request_elapsed_ms", overlayRequestedAt,
                     "event_to_overlay_request_ms", Math.max(0, overlayRequestedAt - startedAt),
                     "overlay_enabled", config.overlayEnabled(),
                     "initial_offer_display", transition.state() == OfferLifecycleState.OFFER_DETECTED));
+        }
+        return new OfferApplicationResult(true, true, true, "overlay_show_requested");
+    }
+
+    private void recordPageContextDecision(UberPageContextTracker.AuthorizationDecision decision,
+                                           String source, String correlationId) {
+        if (captureStore == null || !captureStore.isActive() || decision == null) return;
+        captureStore.record("PAGE_CONTEXT_DECISION", DiagnosticCaptureStore.object(
+                "correlation_id", correlationId, "observed", decision.observed().name(),
+                "last_confirmed", decision.lastConfirmed().name(), "effective", decision.effective().name(),
+                "last_confirmed_age_ms", decision.lastConfirmedAgeMillis(),
+                "uber_window_age_ms", decision.uberWindowAgeMillis(),
+                "uber_window_continuous", decision.windowContinuous(),
+                "observed_window_id", decision.observedWindowId(),
+                "candidate_window_id", decision.candidateWindowId(),
+                "uber_window_ids", DiagnosticCaptureStore.array(decision.uberWindowIds()),
+                "source", source, "authorized", decision.allowed(), "reason", decision.reason(),
+                "invalidation_this_decision", decision.invalidationThisDecision(),
+                "invalidation_reason", decision.invalidationReason(),
+                "parser_accepted", decision.parserAccepted(),
+                "explicit_offer_cue", decision.explicitOfferCue(),
+                "structured_offer_card", decision.structuredOfferCard(),
+                "strong_independent_evidence", decision.strongIndependentEvidence(),
+                "evidence_fields", DiagnosticCaptureStore.array(decision.evidenceFields()),
+                "route_field_count", decision.routeFieldCount()));
+    }
+
+    private void recordPageContextInvalidation(String reason, String source) {
+        if (captureStore != null && captureStore.isActive()) {
+            captureStore.record("PAGE_CONTEXT_INVALIDATED", DiagnosticCaptureStore.object(
+                    "reason", reason, "source", source, "observed", pageContextTracker.observed().name(),
+                    "effective", pageContextTracker.effective(SystemClock.elapsedRealtime()).name()));
+        }
+        DiagnosticLogStore.record(this, "DA_PAGE", "PAGE_CONTEXT_INVALIDATED",
+                "reason=" + safeReason(reason) + "; source=" + safeReason(source));
+    }
+
+    private void invalidatePageContext(String reason) {
+        pageContextTracker.reset(reason);
+        uberPageContext = UberPageContextDetector.Page.UNKNOWN;
+        activeOfferEvidence = OfferContextEvidence.none();
+        recordPageContextInvalidation(reason, "service_lifecycle");
+    }
+
+    private record OfferApplicationResult(boolean contextAuthorized, boolean lifecycleTransitioned,
+                                          boolean overlayRequested, String reason) {
+        static OfferApplicationResult rejected(String reason) {
+            return new OfferApplicationResult(false, false, false, reason);
+        }
+        static OfferApplicationResult blocked(String reason) {
+            return new OfferApplicationResult(false, false, false, reason);
         }
     }
 
@@ -1056,6 +1185,7 @@ public final class UberAccessibilityService extends AccessibilityService {
             logTransition(event);
             if (event.state() == OfferLifecycleState.OFFER_DISAPPEARED) {
                 activeOfferSnapshot = null;
+                activeOfferEvidence = OfferContextEvidence.none();
                 visualCaptureGeneration.incrementAndGet();
                 if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
                 hideOverlay("offer_disappeared");
@@ -1079,6 +1209,15 @@ public final class UberAccessibilityService extends AccessibilityService {
             windows = findUberWindowRoots();
             uberVisible = !windows.roots.isEmpty();
             uberWindowCount = windows.roots.size();
+            List<Integer> uberWindowIds = new java.util.ArrayList<>(windows.roots.size());
+            for (WindowRoot window : windows.roots) uberWindowIds.add(window.id);
+            UberPageContextTracker.WindowObservation windowObservation =
+                    pageContextTracker.observeUberWindows(uberWindowIds, SystemClock.elapsedRealtime());
+            if (windowObservation.contextInvalidated()) {
+                recordPageContextInvalidation(windowObservation.invalidationReason(), "foreground_poll");
+                disableLifecycleOnAnalysis("page_context_" + safeReason(windowObservation.invalidationReason()));
+                hideOverlay("uber_context_continuity_lost");
+            }
             if (!uberVisible) {
                 visualCaptureGeneration.incrementAndGet();
                 if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
@@ -1122,7 +1261,8 @@ public final class UberAccessibilityService extends AccessibilityService {
                         continue;
                     }
                     updateUberPageContext(pageSnapshot, "uber_window_poll_ocr_only",
-                            pageWindow.active || pageWindow.focused);
+                            pageWindow.active || pageWindow.focused, pageWindow.id,
+                            SystemClock.elapsedRealtime());
                 }
                 WindowRoot target = windows.roots.get(0);
                 requestVisualCapture(target.id, "foreground_poll_ocr_only", null, true, pollStartedAt);
@@ -1194,7 +1334,8 @@ public final class UberAccessibilityService extends AccessibilityService {
                 }
             }
             if (selectedOffer != null) {
-                applyOfferResult(selectedOffer, pollStartedAt, "uber_window_poll");
+                applyOfferResult(selectedOffer, pollStartedAt, "uber_window_poll", selectedOfferWindowId,
+                        "poll:" + selectedOfferWindowId + ":" + pollStartedAt);
                 if (strategy == OfferCaptureStrategy.COMPARATIVE) {
                     requestVisualCapture(selectedOfferWindowId, "comparative_foreground_poll",
                             selectedOffer, true, pollStartedAt);
@@ -1278,6 +1419,7 @@ public final class UberAccessibilityService extends AccessibilityService {
     }
 
     private void disableLifecycleOnAnalysis(String reason) {
+        activeOfferEvidence = OfferContextEvidence.none();
         if (lifecycle == null) {
             activeOfferSnapshot = null;
             return;
@@ -1382,7 +1524,8 @@ public final class UberAccessibilityService extends AccessibilityService {
     }
 
     private void recordFieldDecisions(OfferLifecycleEvent event,
-                                      OfferLifecycleMachine.ObservationSource source, String snapshotOrigin) {
+                                      OfferLifecycleMachine.ObservationSource source, String snapshotOrigin,
+                                      String correlationId) {
         if (captureStore == null || !captureStore.isActive() || event.fieldDecisions().isEmpty()) return;
         for (OfferLifecycleEvent.FieldDecision decision : event.fieldDecisions()) {
             String kind = switch (decision.decision()) {
@@ -1393,6 +1536,7 @@ public final class UberAccessibilityService extends AccessibilityService {
                 default -> "OFFER_FIELD_DECISION";
             };
             captureStore.record(kind, DiagnosticCaptureStore.object(
+                    "correlation_id", correlationId,
                     "offer_session_id", event.sessionId(), "field", decision.field().name(),
                     "previous_value", safeFieldValue(decision.field(), decision.previousValue()),
                     "observed_value", safeFieldValue(decision.field(), decision.observedValue()),
@@ -1421,6 +1565,10 @@ public final class UberAccessibilityService extends AccessibilityService {
     }
 
     private void recordLifecycle(OfferLifecycleEvent event, TripOffer offer) {
+        recordLifecycle(event, offer, null);
+    }
+
+    private void recordLifecycle(OfferLifecycleEvent event, TripOffer offer, String correlationId) {
         if (captureStore == null || !captureStore.isActive() || event == null) return;
         String session = captureStore.currentSessionId();
         if (session != null && !session.equals(lastCaptureSessionId)) {
@@ -1430,6 +1578,7 @@ public final class UberAccessibilityService extends AccessibilityService {
             lastParserDiagnosticAt = 0;
         }
         JSONObject details = DiagnosticCaptureStore.object(
+                "correlation_id", correlationId,
                 "state", String.valueOf(event.state()), "transitioned", event.transitioned(),
                 "session_id", event.sessionId(), "reason", event.reason(), "offer_present", offer != null,
                 "amount", offer == null ? null : offer.offeredAmount(),
@@ -1450,6 +1599,9 @@ public final class UberAccessibilityService extends AccessibilityService {
                                          EventRequest request, String activePackage, JSONArray windows,
                                          long processingMillis, boolean monitoringEnabled,
                                          WindowRoot window, long queueMillis, long treeReadMillis) {
+        String correlationId = request.foregroundPoll
+                ? "poll:" + window.id + ":" + request.startedAt
+                : "event:" + window.id + ":" + request.startedAt;
         String fingerprint = window.id + "|" + AccessibilityTreeReader.contentFingerprint(snapshot);
         boolean candidate = AccessibilityTreeReader.containsOfferCandidate(snapshot);
         boolean structureSignal = AccessibilityTreeReader.containsOfferStructureSignal(snapshot);
@@ -1460,6 +1612,7 @@ public final class UberAccessibilityService extends AccessibilityService {
         if (captureStore.shouldCaptureTreeSnapshot(Integer.toString(window.id), fingerprint,
                 candidate, importantChange)) {
             captureStore.record("UBER_TREE_SNAPSHOT", DiagnosticCaptureStore.object(
+                    "correlation_id", correlationId,
                     "event_type", request.eventType,
                     "event_type_name", AccessibilityEvent.eventTypeToString(request.eventType),
                     "event_package", request.sourcePackage,
@@ -1488,6 +1641,7 @@ public final class UberAccessibilityService extends AccessibilityService {
         }
         if (shouldRecordParserResult(result, window.id)) {
             captureStore.record("PARSER_RESULT", DiagnosticCaptureStore.object(
+                    "correlation_id", correlationId,
                     "accepted", result.accepted(), "rejection_reason", result.rejectionReason(),
                     "found_fields", DiagnosticCaptureStore.array(result.foundFields()),
                     "unavailable_fields", DiagnosticCaptureStore.array(result.unavailableFields()),
@@ -1710,11 +1864,8 @@ public final class UberAccessibilityService extends AccessibilityService {
     }
 
     private void showSimulation(TripOffer offer, long session) {
-        if (uberPageContext != UberPageContextDetector.Page.HOME) {
-            DiagnosticLogStore.record(this, "DA_OVERLAY", "SIMULATION_OVERLAY_SUPPRESSED",
-                    "page=" + uberPageContext.name() + "; reason=uber_home_tab_not_confirmed");
-            return;
-        }
+        DiagnosticLogStore.record(this, "DA_OVERLAY", "SIMULATION_OVERLAY_CONTEXT",
+                "page=" + uberPageContext.name() + "; real_offer_home_guard=bypassed_by_explicit_simulation");
         RideMetrics metrics = calculator.calculate(offer);
         ClassificationResult classification = classificationService.classify(metrics, offer.passengerRating(), config.loadThresholds());
         overlay.show(offer, metrics, classification, session, true);
@@ -1724,16 +1875,25 @@ public final class UberAccessibilityService extends AccessibilityService {
         Handler handler = analysisHandler;
         if (handler == null) return;
         handler.post(() -> {
-            if (uberPageContext != UberPageContextDetector.Page.HOME) {
+            TripOffer offer = lifecycle == null ? null : lifecycle.activeOffer();
+            if (offer == null || !config.monitoringEnabled()) return;
+            String correlation = "restore:" + lifecycle.sessionId();
+            UberPageContextTracker.AuthorizationDecision decision = pageContextTracker.authorize(
+                    activeOfferEvidence, SystemClock.elapsedRealtime(), -1);
+            recordPageContextDecision(decision, "overlay_restore", correlation);
+            if (!decision.allowed()) {
                 hideOverlay("uber_page_not_home");
                 return;
             }
-            TripOffer offer = lifecycle == null ? null : lifecycle.activeOffer();
-            if (offer == null || !config.monitoringEnabled()) return;
             RideMetrics metrics = calculator.calculate(offer);
             ClassificationResult classification = classificationService.classify(
                     metrics, offer.passengerRating(), config.loadThresholds());
-            overlay.show(offer, metrics, classification, lifecycle.sessionId(), false);
+            overlay.show(offer, metrics, classification, lifecycle.sessionId(), false, correlation);
+            if (captureStore != null && captureStore.isActive()) {
+                captureStore.record("OFFER_TO_OVERLAY_RESTORE", DiagnosticCaptureStore.object(
+                        "correlation_id", correlation, "offer_session_id", lifecycle.sessionId(),
+                        "reason", "overlay_configuration_changed", "authorized", decision.allowed()));
+            }
         });
     }
 
