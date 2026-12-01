@@ -149,6 +149,10 @@ O serviço recebe metadados de eventos de acessibilidade para acompanhar mudanç
 
 ## Diagnóstico
 
+Antes de uma validação física, use **Preparar para testar** na tela principal. O botão verifica a conexão real do serviço e, quando conectado, ativa monitoramento, cartão e diagnóstico detalhado; inicia uma sessão local se ainda não houver uma. Ele preserva os registros existentes, os limites do semáforo, a estratégia de captura e a duração configurada do cartão. Só considere o app pronto quando o status mostrar **PRONTO**.
+
+O Android/HyperOS pode listar um serviço de acessibilidade como habilitado sem mantê-lo conectado. Nesse caso, o botão abre as configurações e orienta a desligar e ligar manualmente **Monitoramento do Uber Driver**. Ao retornar, o app aguarda a reconexão e conclui a preparação automaticamente. O Android exige essa ação manual; o app não pode reiniciar nem ativar serviços de acessibilidade por conta própria. A mesma recuperação pode ser necessária para outros apps com serviços de acessibilidade.
+
 Os eventos resumidos aparecem na tela principal e são escritos no Logcat com estas tags:
 
 ```powershell

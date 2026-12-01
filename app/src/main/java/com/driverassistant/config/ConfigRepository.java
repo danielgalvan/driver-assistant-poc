@@ -71,6 +71,9 @@ public final class ConfigRepository {
     }
 
     public boolean overlayEnabled() { return preferences.getBoolean("overlay_enabled", true); }
+    public void setOverlayEnabled(boolean enabled) {
+        preferences.edit().putBoolean("overlay_enabled", enabled).apply();
+    }
     public int overlayDurationSeconds() { return preferences.getInt("overlay_duration_seconds", 12); }
     public String overlayPosition() { return preferences.getString("overlay_position", "TOP_RIGHT"); }
     public boolean showAmount() { return preferences.getBoolean("show_amount", true); }

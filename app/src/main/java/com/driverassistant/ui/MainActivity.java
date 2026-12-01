@@ -33,6 +33,7 @@ import com.driverassistant.domain.RideMetrics;
 import com.driverassistant.domain.Signal;
 import com.driverassistant.domain.TripOffer;
 import com.driverassistant.lifecycle.MonitoringActivationPolicy;
+import com.driverassistant.lifecycle.MonitoringReadiness;
 import com.driverassistant.util.DiagnosticLogStore;
 import com.driverassistant.util.DiagnosticCaptureStore;
 import com.google.android.material.card.MaterialCardView;
@@ -60,6 +61,8 @@ public final class MainActivity extends AppCompatActivity {
     private TextView permissionStatus;
     private TextView monitoringStatus;
     private MaterialButton toggleMonitoringButton;
+    private TextView preparationStatus;
+    private MaterialButton prepareForTestButton;
     private TextView uberStatus;
     private TextView uberSeenStatus;
     private TextView lastUberEventStatus;
@@ -78,8 +81,30 @@ public final class MainActivity extends AppCompatActivity {
     private MaterialButton captureExportButton;
     private MaterialButton captureLimitButton;
     private boolean captureExportInProgress;
+    private boolean prepareAfterAccessibilitySettings;
+    private int accessibilityReconnectAttempts;
     private MaterialCardView simulationCard;
     private LinearLayout simulationContent;
+
+    private final Runnable accessibilityReconnectCheck = new Runnable() {
+        @Override public void run() {
+            if (!prepareAfterAccessibilitySettings) return;
+            if (isAccessibilityServiceEnabled() && UberAccessibilityService.isConnected()) {
+                prepareAfterAccessibilitySettings = false;
+                completePreparation();
+                return;
+            }
+            accessibilityReconnectAttempts++;
+            if (accessibilityReconnectAttempts < 20) {
+                handler.postDelayed(this, 500);
+                return;
+            }
+            prepareAfterAccessibilitySettings = false;
+            refreshScreen();
+            Toast.makeText(MainActivity.this, R.string.prepare_service_still_disconnected,
+                    Toast.LENGTH_LONG).show();
+        }
+    };
 
     private final Runnable refreshTask = new Runnable() {
         @Override public void run() {
@@ -99,6 +124,8 @@ public final class MainActivity extends AppCompatActivity {
         permissionStatus = findViewById(R.id.permission_status);
         monitoringStatus = findViewById(R.id.monitoring_status);
         toggleMonitoringButton = findViewById(R.id.toggle_monitoring_button);
+        preparationStatus = findViewById(R.id.preparation_status);
+        prepareForTestButton = findViewById(R.id.prepare_for_test_button);
         uberStatus = findViewById(R.id.uber_status);
         uberSeenStatus = findViewById(R.id.uber_seen_status);
         lastUberEventStatus = findViewById(R.id.last_uber_event_status);
@@ -122,6 +149,7 @@ public final class MainActivity extends AppCompatActivity {
         findViewById(R.id.open_accessibility_button).setOnClickListener(view ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         toggleMonitoringButton.setOnClickListener(view -> toggleMonitoring());
+        prepareForTestButton.setOnClickListener(view -> prepareForTest());
         findViewById(R.id.settings_button).setOnClickListener(view ->
                 startActivity(new Intent(this, SettingsActivity.class)));
         findViewById(R.id.simulate_button).setOnClickListener(view -> runSimulation());
@@ -139,10 +167,16 @@ public final class MainActivity extends AppCompatActivity {
         super.onResume();
         handler.removeCallbacks(refreshTask);
         handler.post(refreshTask);
+        if (prepareAfterAccessibilitySettings) {
+            accessibilityReconnectAttempts = 0;
+            handler.removeCallbacks(accessibilityReconnectCheck);
+            handler.postDelayed(accessibilityReconnectCheck, 400);
+        }
     }
 
     @Override protected void onPause() {
         handler.removeCallbacks(refreshTask);
+        handler.removeCallbacks(accessibilityReconnectCheck);
         super.onPause();
     }
 
@@ -172,6 +206,12 @@ public final class MainActivity extends AppCompatActivity {
         toggleMonitoringButton.setBackgroundTintList(ColorStateList.valueOf(getColor(
                 monitoring ? R.color.signal_red : R.color.action_green)));
         toggleMonitoringButton.setTextColor(getColor(android.R.color.white));
+        MonitoringReadiness.Blocker readiness = currentReadiness(enabledInSettings, serviceConnected);
+        preparationStatus.setText(readinessMessage(readiness));
+        preparationStatus.setTextColor(getColor(readiness == MonitoringReadiness.Blocker.READY
+                ? R.color.signal_green : R.color.signal_red));
+        prepareForTestButton.setText(readiness == MonitoringReadiness.Blocker.READY
+                ? R.string.prepare_for_test_ready : R.string.prepare_for_test);
         uberSeenStatus.setText(getString(R.string.uber_seen_before,
                 DiagnosticLogStore.uberDetected(this) ? getString(R.string.yes) : getString(R.string.no)));
         uberStatus.setText(getString(R.string.uber_foreground,
@@ -236,28 +276,12 @@ public final class MainActivity extends AppCompatActivity {
 
     private void startCaptureNow() {
         if (captureStore.startCapture()) {
-            var thresholds = config.loadThresholds();
             captureStore.record("MODE_STATE", DiagnosticCaptureStore.object(
                     "reason", "capture_started",
                     "accessibility_service_connected", UberAccessibilityService.isConnected(),
                     "monitoring_enabled", config.monitoringEnabled(),
                     "overlay_configured", config.overlayEnabled()));
-            captureStore.record("SESSION_CONTEXT", DiagnosticCaptureStore.object(
-                    "app_version", BuildConfig.VERSION_NAME, "version_code", BuildConfig.VERSION_CODE,
-                    "android_api", Build.VERSION.SDK_INT,
-                    "capture_strategy", config.offerCaptureStrategy().name(),
-                    "monitoring_enabled", config.monitoringEnabled(),
-                    "overlay_enabled", config.overlayEnabled(),
-                    "overlay_duration_seconds", config.overlayDurationSeconds(),
-                    "overlay_position", config.overlayPosition(),
-                    "offer_disappearance_tolerance_ms", config.offerDisappearanceToleranceMillis(),
-                    "classification_strategy", thresholds.strategy().name(),
-                    "per_km_enabled", thresholds.perKmEnabled(), "per_km_red_below", thresholds.perKmRedBelow(),
-                    "per_km_green_from", thresholds.perKmGreenFrom(),
-                    "per_hour_enabled", thresholds.perHourEnabled(), "per_hour_red_below", thresholds.perHourRedBelow(),
-                    "per_hour_green_from", thresholds.perHourGreenFrom(),
-                    "rating_enabled", thresholds.ratingEnabled(), "rating_red_below", thresholds.ratingRedBelow(),
-                    "rating_green_from", thresholds.ratingGreenFrom()));
+            recordCaptureSessionContext();
             Toast.makeText(this, R.string.capture_started, Toast.LENGTH_SHORT).show();
         } else {
             Toast.makeText(this, R.string.capture_start_failed, Toast.LENGTH_LONG).show();
@@ -362,6 +386,121 @@ public final class MainActivity extends AppCompatActivity {
         config.setMonitoringEnabled(enabled);
         UberAccessibilityService.updateMonitoring(enabled);
         refreshScreen();
+    }
+
+    private void prepareForTest() {
+        MonitoringReadiness.Blocker readiness = currentReadiness(
+                isAccessibilityServiceEnabled(), UberAccessibilityService.isConnected());
+        if (readiness == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_ENABLED
+                || readiness == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_CONNECTED) {
+            captureStore.record("PREPARATION_BLOCKED", DiagnosticCaptureStore.object(
+                    "blocker", readiness.name(),
+                    "accessibility_enabled", isAccessibilityServiceEnabled(),
+                    "accessibility_service_connected", UberAccessibilityService.isConnected()));
+            showAccessibilityRecovery(readiness);
+            return;
+        }
+        completePreparation();
+    }
+
+    private void showAccessibilityRecovery(MonitoringReadiness.Blocker blocker) {
+        int message = blocker == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_ENABLED
+                ? R.string.prepare_accessibility_disabled_message
+                : R.string.prepare_service_disconnected_message;
+        new MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.prepare_accessibility_title)
+                .setMessage(message)
+                .setPositiveButton(R.string.open_accessibility, (dialog, which) -> {
+                    prepareAfterAccessibilitySettings = true;
+                    accessibilityReconnectAttempts = 0;
+                    startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                })
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> {
+                    prepareAfterAccessibilitySettings = false;
+                    handler.removeCallbacks(accessibilityReconnectCheck);
+                })
+                .setOnCancelListener(dialog -> {
+                    prepareAfterAccessibilitySettings = false;
+                    handler.removeCallbacks(accessibilityReconnectCheck);
+                })
+                .show();
+    }
+
+    private void completePreparation() {
+        if (!isAccessibilityServiceEnabled() || !UberAccessibilityService.isConnected()) {
+            refreshScreen();
+            return;
+        }
+        boolean captureWasActive = captureStore.status().active();
+        if (!captureWasActive && !captureStore.startCapture()) {
+            Toast.makeText(this, R.string.capture_start_failed, Toast.LENGTH_LONG).show();
+            refreshScreen();
+            return;
+        }
+
+        boolean monitoringChanged = !config.monitoringEnabled();
+        boolean overlayChanged = !config.overlayEnabled();
+        config.setMonitoringEnabled(true);
+        config.setOverlayEnabled(true);
+        config.setDetailedDiagnosticsEnabled(true);
+        if (overlayChanged) UberAccessibilityService.refreshOverlayConfiguration();
+        if (monitoringChanged) UberAccessibilityService.updateMonitoring(true);
+
+        if (!captureWasActive) recordCaptureSessionContext();
+
+        captureStore.record("PREPARATION_COMPLETED", DiagnosticCaptureStore.object(
+                "accessibility_enabled", true,
+                "accessibility_service_connected", UberAccessibilityService.isConnected(),
+                "monitoring_enabled", config.monitoringEnabled(),
+                "overlay_enabled", config.overlayEnabled(),
+                "diagnostic_capture_active", captureStore.status().active(),
+                "detailed_diagnostics_enabled", config.detailedDiagnosticsEnabled(),
+                "capture_strategy", config.offerCaptureStrategy().name(),
+                "overlay_duration_seconds", config.overlayDurationSeconds()));
+        refreshScreen();
+        if (currentReadiness(true, UberAccessibilityService.isConnected()) == MonitoringReadiness.Blocker.READY) {
+            Toast.makeText(this, R.string.prepare_completed, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private MonitoringReadiness.Blocker currentReadiness(boolean accessibilityEnabled,
+                                                          boolean serviceConnected) {
+        return MonitoringReadiness.evaluate(accessibilityEnabled, serviceConnected,
+                config.monitoringEnabled(), config.overlayEnabled(), captureStore.status().active(),
+                config.detailedDiagnosticsEnabled());
+    }
+
+    private int readinessMessage(MonitoringReadiness.Blocker blocker) {
+        return switch (blocker) {
+            case READY -> R.string.prepare_status_ready;
+            case ACCESSIBILITY_NOT_ENABLED -> R.string.prepare_status_accessibility_disabled;
+            case ACCESSIBILITY_NOT_CONNECTED -> R.string.prepare_status_service_disconnected;
+            case MONITORING_DISABLED -> R.string.prepare_status_monitoring_disabled;
+            case OVERLAY_DISABLED -> R.string.prepare_status_overlay_disabled;
+            case DIAGNOSTICS_INACTIVE -> R.string.prepare_status_diagnostics_inactive;
+            case DETAILED_DIAGNOSTICS_DISABLED -> R.string.prepare_status_detailed_diagnostics_disabled;
+        };
+    }
+
+    private void recordCaptureSessionContext() {
+        var thresholds = config.loadThresholds();
+        captureStore.record("SESSION_CONTEXT", DiagnosticCaptureStore.object(
+                "app_version", BuildConfig.VERSION_NAME, "version_code", BuildConfig.VERSION_CODE,
+                "android_api", Build.VERSION.SDK_INT,
+                "capture_strategy", config.offerCaptureStrategy().name(),
+                "monitoring_enabled", config.monitoringEnabled(),
+                "overlay_enabled", config.overlayEnabled(),
+                "detailed_diagnostics_enabled", config.detailedDiagnosticsEnabled(),
+                "overlay_duration_seconds", config.overlayDurationSeconds(),
+                "overlay_position", config.overlayPosition(),
+                "offer_disappearance_tolerance_ms", config.offerDisappearanceToleranceMillis(),
+                "classification_strategy", thresholds.strategy().name(),
+                "per_km_enabled", thresholds.perKmEnabled(), "per_km_red_below", thresholds.perKmRedBelow(),
+                "per_km_green_from", thresholds.perKmGreenFrom(),
+                "per_hour_enabled", thresholds.perHourEnabled(), "per_hour_red_below", thresholds.perHourRedBelow(),
+                "per_hour_green_from", thresholds.perHourGreenFrom(),
+                "rating_enabled", thresholds.ratingEnabled(), "rating_red_below", thresholds.ratingRedBelow(),
+                "rating_green_from", thresholds.ratingGreenFrom()));
     }
 
     private boolean ensureAccessibilityServiceReady() {
