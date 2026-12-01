@@ -7,7 +7,8 @@ import java.util.Iterator;
 public final class BoundedEventQueue<T> {
     public record OfferResult<T>(boolean accepted, T dropped, boolean incomingDropped, String reason) { }
 
-    private record Entry<T>(T value, int priority, String key, boolean protectedSnapshot) { }
+    private record Entry<T>(T value, int priority, String key, boolean protectedSnapshot,
+                            long enqueuedAtMillis) { }
 
     private final int capacity;
     private final ArrayDeque<Entry<T>> entries = new ArrayDeque<>();
@@ -18,7 +19,7 @@ public final class BoundedEventQueue<T> {
     }
 
     public synchronized OfferResult<T> offer(T value, int priority) {
-        return offer(value, priority, null, false);
+        return offer(value, priority, null, false, System.nanoTime() / 1_000_000L);
     }
 
     /**
@@ -26,6 +27,11 @@ public final class BoundedEventQueue<T> {
      * card or an offer-related accessibility node) cannot be replaced by ordinary map noise.
      */
     public synchronized OfferResult<T> offer(T value, int priority, String key, boolean protectedSnapshot) {
+        return offer(value, priority, key, protectedSnapshot, System.nanoTime() / 1_000_000L);
+    }
+
+    public synchronized OfferResult<T> offer(T value, int priority, String key, boolean protectedSnapshot,
+                                             long enqueuedAtMillis) {
         if (value == null) throw new IllegalArgumentException("value must not be null");
 
         if (key != null) {
@@ -43,12 +49,12 @@ public final class BoundedEventQueue<T> {
                 break;
             }
             if (replaced != null) {
-                entries.addLast(new Entry<>(value, priority, key, protectedSnapshot));
+                entries.addLast(new Entry<>(value, priority, key, protectedSnapshot, enqueuedAtMillis));
                 return new OfferResult<>(true, replaced.value(), false, "coalesced_same_window");
             }
         }
         if (entries.size() < capacity) {
-            entries.addLast(new Entry<>(value, priority, key, protectedSnapshot));
+            entries.addLast(new Entry<>(value, priority, key, protectedSnapshot, enqueuedAtMillis));
             return new OfferResult<>(true, null, false, "queued");
         }
 
@@ -77,7 +83,7 @@ public final class BoundedEventQueue<T> {
             }
         }
         if (dropped == null) return new OfferResult<>(false, value, true, "no_evictable_snapshot");
-        entries.addLast(new Entry<>(value, priority, key, protectedSnapshot));
+        entries.addLast(new Entry<>(value, priority, key, protectedSnapshot, enqueuedAtMillis));
         return new OfferResult<>(true, dropped, false, "evicted_oldest_low_priority_unprotected");
     }
 
@@ -88,6 +94,12 @@ public final class BoundedEventQueue<T> {
 
     public synchronized int size() { return entries.size(); }
     public synchronized boolean isEmpty() { return entries.isEmpty(); }
+
+    /** Returns the age of the oldest item using the same monotonic clock supplied at offer time. */
+    public synchronized long oldestAgeMillis(long nowMillis) {
+        Entry<T> oldest = entries.peekFirst();
+        return oldest == null ? 0 : Math.max(0, nowMillis - oldest.enqueuedAtMillis());
+    }
 
     public synchronized void clear() { entries.clear(); }
 }

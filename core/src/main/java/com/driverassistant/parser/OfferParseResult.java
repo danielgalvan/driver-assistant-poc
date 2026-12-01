@@ -14,6 +14,7 @@ public final class OfferParseResult {
     private final Set<String> foundFields;
     private final Set<String> unavailableFields;
     private final List<String> diagnosticTrace;
+    private final OfferContextEvidence contextEvidence;
 
     public OfferParseResult(TripOffer offer, String rejectionReason,
                             Set<String> foundFields, Set<String> unavailableFields) {
@@ -23,11 +24,19 @@ public final class OfferParseResult {
     public OfferParseResult(TripOffer offer, String rejectionReason,
                             Set<String> foundFields, Set<String> unavailableFields,
                             List<String> diagnosticTrace) {
+        this(offer, rejectionReason, foundFields, unavailableFields, diagnosticTrace,
+                OfferContextEvidence.none());
+    }
+
+    public OfferParseResult(TripOffer offer, String rejectionReason,
+                            Set<String> foundFields, Set<String> unavailableFields,
+                            List<String> diagnosticTrace, OfferContextEvidence contextEvidence) {
         this.offer = offer;
         this.rejectionReason = rejectionReason;
         this.foundFields = Collections.unmodifiableSet(new LinkedHashSet<>(foundFields));
         this.unavailableFields = Collections.unmodifiableSet(new LinkedHashSet<>(unavailableFields));
         this.diagnosticTrace = List.copyOf(diagnosticTrace == null ? List.of() : diagnosticTrace);
+        this.contextEvidence = contextEvidence == null ? OfferContextEvidence.none() : contextEvidence;
     }
 
     public TripOffer offer() { return offer; }
@@ -35,5 +44,6 @@ public final class OfferParseResult {
     public Set<String> foundFields() { return foundFields; }
     public Set<String> unavailableFields() { return unavailableFields; }
     public List<String> diagnosticTrace() { return diagnosticTrace; }
+    public OfferContextEvidence contextEvidence() { return contextEvidence; }
     public boolean accepted() { return offer != null; }
 }

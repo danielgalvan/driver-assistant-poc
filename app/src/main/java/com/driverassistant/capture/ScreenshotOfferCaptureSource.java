@@ -13,11 +13,11 @@ import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
+import com.driverassistant.diagnostics.AsyncOperationGate;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 /** Official AccessibilityService screenshot source. It never reads text from foreign windows. */
 public final class ScreenshotOfferCaptureSource implements OfferCaptureSource, AutoCloseable {
@@ -25,8 +25,7 @@ public final class ScreenshotOfferCaptureSource implements OfferCaptureSource, A
     private final AccessibilityService service;
     private final String uberPackage;
     private final Executor callbackExecutor;
-    private final AtomicBoolean inFlight = new AtomicBoolean();
-    private final AtomicLong generation = new AtomicLong();
+    private final AsyncOperationGate operationGate = new AsyncOperationGate();
     private volatile long lastRequestAt;
     private volatile boolean closed;
 
@@ -53,81 +52,81 @@ public final class ScreenshotOfferCaptureSource implements OfferCaptureSource, A
             dispatch(callback, Capture.failure("rate_limited", 0, windowId, false));
             return;
         }
-        if (!inFlight.compareAndSet(false, true)) {
+        long requestId = operationGate.begin(requestedAt);
+        if (requestId == 0) {
             dispatch(callback, Capture.failure("capture_already_in_flight", 0, windowId, false));
             return;
         }
         lastRequestAt = requestedAt;
-        long requestGeneration = generation.get();
         boolean windowSpecific = apiMode == ScreenshotApiPolicy.Mode.TARGET_UBER_WINDOW;
         long captureStarted = SystemClock.elapsedRealtime();
         WindowContext context = inspectWindow(windowId, !windowSpecific);
         if (context.reason != null) {
-            finish(callback, Capture.failure(context.reason, elapsed(captureStarted), windowId, windowSpecific));
+            finish(requestId, callback, Capture.failure(context.reason, elapsed(captureStarted), windowId, windowSpecific));
             return;
         }
         try {
             AccessibilityService.TakeScreenshotCallback resultCallback = new AccessibilityService.TakeScreenshotCallback() {
                 @Override public void onSuccess(ScreenshotResult result) {
-                    callbackExecutor.execute(() -> handleSuccess(result, context, trigger, requestGeneration,
-                            captureStarted, windowId, windowSpecific, callback));
+                    callbackExecutor.execute(() -> handleSuccess(result, context, trigger,
+                            requestId, captureStarted, windowId, windowSpecific, callback));
                 }
 
                 @Override public void onFailure(int errorCode) {
-                    callbackExecutor.execute(() -> finish(callback, Capture.failure(
+                    callbackExecutor.execute(() -> finish(requestId, callback, Capture.failure(
                             screenshotError(errorCode), elapsed(captureStarted), windowId, windowSpecific)));
                 }
             };
             if (windowSpecific) service.takeScreenshotOfWindow(windowId, callbackExecutor, resultCallback);
             else service.takeScreenshot(Display.DEFAULT_DISPLAY, callbackExecutor, resultCallback);
         } catch (RuntimeException exception) {
-            finish(callback, Capture.failure(exception.getClass().getSimpleName(), elapsed(captureStarted),
+            finish(requestId, callback, Capture.failure(exception.getClass().getSimpleName(), elapsed(captureStarted),
                     windowId, windowSpecific));
         }
     }
 
     // This callback is supplied only by the guarded API 30+ screenshot calls above.
     @SuppressLint("NewApi")
-    private void handleSuccess(ScreenshotResult result, WindowContext before, String trigger, long requestGeneration,
+    private void handleSuccess(ScreenshotResult result, WindowContext before, String trigger, long requestId,
                                long startedAt, int windowId, boolean windowSpecific, Callback callback) {
         Bitmap hardwareBitmap = null;
         Bitmap softwareBitmap = null;
         HardwareBuffer buffer = null;
         try {
-            if (closed || generation.get() != requestGeneration) {
-                finish(callback, Capture.failure("capture_invalidated", elapsed(startedAt), windowId, windowSpecific));
+            buffer = result.getHardwareBuffer();
+            if (closed || !operationGate.isCurrent(requestId)) {
+                finish(requestId, callback, Capture.failure("capture_invalidated", elapsed(startedAt), windowId, windowSpecific));
                 return;
             }
             WindowContext after = inspectWindow(windowId, !windowSpecific);
             if (after.reason != null) {
-                finish(callback, Capture.failure("context_changed_" + after.reason, elapsed(startedAt), windowId, windowSpecific));
+                finish(requestId, callback, Capture.failure("context_changed_" + after.reason, elapsed(startedAt), windowId, windowSpecific));
                 return;
             }
-            buffer = result.getHardwareBuffer();
             ColorSpace colorSpace = result.getColorSpace();
             if (colorSpace == null) colorSpace = ColorSpace.get(ColorSpace.Named.SRGB);
             hardwareBitmap = Bitmap.wrapHardwareBuffer(buffer, colorSpace);
             if (hardwareBitmap == null) {
-                finish(callback, Capture.failure("hardware_buffer_unavailable", elapsed(startedAt), windowId, windowSpecific));
+                finish(requestId, callback, Capture.failure("hardware_buffer_unavailable", elapsed(startedAt), windowId, windowSpecific));
                 return;
             }
             softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false);
             if (softwareBitmap == null) {
-                finish(callback, Capture.failure("software_copy_unavailable", elapsed(startedAt), windowId, windowSpecific));
+                finish(requestId, callback, Capture.failure("software_copy_unavailable", elapsed(startedAt), windowId, windowSpecific));
                 return;
             }
             Bitmap isolated = windowSpecific ? softwareBitmap : cropToUberWindow(softwareBitmap, before.targetBounds);
             if (isolated == null) {
-                finish(callback, Capture.failure("target_window_crop_failed", elapsed(startedAt), windowId, windowSpecific));
+                finish(requestId, callback, Capture.failure("target_window_crop_failed", elapsed(startedAt), windowId, windowSpecific));
                 return;
             }
             if (isolated != softwareBitmap) softwareBitmap.recycle();
             softwareBitmap = null;
             Capture capture = Capture.success(isolated, elapsed(startedAt), windowId, windowSpecific,
                     trigger == null ? "window_change" : trigger, before.foreignWindowCount);
-            finish(callback, capture);
+            finish(requestId, callback, capture);
         } catch (RuntimeException exception) {
-            finish(callback, Capture.failure(exception.getClass().getSimpleName(), elapsed(startedAt),
+            finish(requestId, callback, Capture.failure(exception.getClass().getSimpleName(), elapsed(startedAt),
                     windowId, windowSpecific));
         } finally {
             if (softwareBitmap != null && !softwareBitmap.isRecycled()) softwareBitmap.recycle();
@@ -209,8 +208,11 @@ public final class ScreenshotOfferCaptureSource implements OfferCaptureSource, A
         return Bitmap.createBitmap(screenshot, left, top, right - left, bottom - top);
     }
 
-    private void finish(Callback callback, Capture capture) {
-        inFlight.set(false);
+    private void finish(long requestId, Callback callback, Capture capture) {
+        if (!operationGate.complete(requestId)) {
+            if (capture != null && capture.bitmap != null && !capture.bitmap.isRecycled()) capture.bitmap.recycle();
+            return;
+        }
         dispatch(callback, capture);
     }
 
@@ -234,7 +236,17 @@ public final class ScreenshotOfferCaptureSource implements OfferCaptureSource, A
         return "android_screenshot_error_" + code;
     }
 
-    public void cancelPending() { generation.incrementAndGet(); }
+    public void cancelPending() {
+        operationGate.cancel();
+    }
+
+    /** Releases a capture whose platform callback did not arrive before the watchdog deadline. */
+    public boolean expirePending(long nowElapsed, long timeoutMillis) {
+        return operationGate.expire(nowElapsed, timeoutMillis);
+    }
+
+    public boolean isInFlight() { return operationGate.inFlight(); }
+    public long inFlightStartedAt() { return operationGate.startedAtMillis(); }
 
     /** Rechecks package ownership and foreground safety after the OCR task has completed. */
     public boolean stillValid(int windowId, boolean windowSpecific) {

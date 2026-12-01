@@ -62,12 +62,42 @@
                     android:textStyle="bold" />
                 <TextView android:id="@+id/accessibility_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/permission_status" style="@style/StatusLine" />
+                <TextView android:id="@+id/service_health_status" style="@style/StatusLine" />
+                <TextView android:id="@+id/battery_optimization_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/monitoring_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/uber_seen_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/uber_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/last_uber_event_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/active_offer_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/overlay_status" style="@style/StatusLine" />
+                <TextView
+                    android:id="@+id/preparation_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="@color/surface_soft"
+                    android:padding="12dp"
+                    android:textColor="@color/signal_red"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/prepare_for_test_button"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:minHeight="64dp"
+                    android:backgroundTint="@color/action_green"
+                    android:text="@string/prepare_for_test"
+                    android:textColor="@android:color/white"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingTop="4dp"
+                    android:text="@string/prepare_for_test_disclosure"
+                    android:textColor="@color/ink_secondary"
+                    android:textSize="12sp" />
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

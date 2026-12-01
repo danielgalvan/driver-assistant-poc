@@ -8,6 +8,15 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public final class BoundedEventQueueTest {
+    @Test public void reportsOldestQueuedItemAgeUsingCallerClock() {
+        BoundedEventQueue<String> queue = new BoundedEventQueue<>(2);
+        queue.offer("first", 1, "a", false, 100);
+        queue.offer("second", 1, "b", false, 180);
+        assertEquals(200, queue.oldestAgeMillis(300));
+        queue.pollFirst();
+        assertEquals(120, queue.oldestAgeMillis(300));
+    }
+
     @Test public void preservesFifoOrderWhileThereIsCapacity() {
         BoundedEventQueue<String> queue = new BoundedEventQueue<>(3);
         assertTrue(queue.offer("first", 1).accepted());

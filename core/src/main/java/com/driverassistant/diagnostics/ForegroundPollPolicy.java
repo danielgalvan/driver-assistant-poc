@@ -53,6 +53,13 @@ public final class ForegroundPollPolicy {
         return nextDelayMillis;
     }
 
+    /** Resets a stale single-flight flag only after the caller has verified the worker is responsive. */
+    public synchronized void recoverStalledFlight() {
+        inFlight.set(false);
+        stablePolls = 0;
+        nextDelayMillis = FAST_INTERVAL_MILLIS;
+    }
+
     public boolean enabled() { return enabled; }
     public boolean inFlight() { return inFlight.get(); }
     public long nextDelayMillis() { return nextDelayMillis; }
