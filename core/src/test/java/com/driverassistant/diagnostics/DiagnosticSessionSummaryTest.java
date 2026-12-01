@@ -83,4 +83,30 @@ public final class DiagnosticSessionSummaryTest {
         Map<?, ?> divergences = (Map<?, ?>) ((Map<?, ?>) summary.toMap()).get("divergences");
         assertEquals(2L, divergences.get("field_conflicts"));
     }
+
+    @Test public void aggregatesServiceRecoveryAndObservedUnavailableTime() {
+        DiagnosticSessionSummary summary = new DiagnosticSessionSummary();
+        summary.accept("OFFER_RECOGNIZED", 900,
+                Map.of("offer_session_id", "4", "source", "accessibility", "initially_incomplete", "false"));
+        summary.accept("SERVICE_HEALTH_CHANGED", 1_000,
+                Map.of("previous_state", "OPERATIONAL", "new_state", "STALLED"));
+        summary.accept("SERVICE_RECOVERY_STARTED", 1_100, Map.of("attempt", "1"));
+        summary.accept("SERVICE_HEALTH_CHANGED", 2_000,
+                Map.of("previous_state", "STALLED", "new_state", "RECOVERING"));
+        summary.accept("SERVICE_RECOVERY_COMPLETED", 3_500,
+                Map.of("component", "FOREGROUND_POLL", "verified", "true"));
+        summary.accept("SERVICE_HEALTH_CHANGED", 3_500,
+                Map.of("previous_state", "RECOVERING", "new_state", "OPERATIONAL"));
+        summary.accept("SERVICE_RECOVERY_FAILED", 5_000, Map.of("attempt", "2"));
+        summary.accept("SERVICE_MANUAL_RECOVERY_REQUIRED", 6_000, Map.of("component", "SERVICE"));
+
+        Map<?, ?> root = (Map<?, ?>) summary.toMap();
+        Map<?, ?> health = (Map<?, ?>) root.get("service_health");
+        Map<?, ?> offers = (Map<?, ?>) root.get("offers");
+        assertEquals(1, offers.get("unique_recognized"));
+        assertEquals(1L, health.get("automatic_recoveries_succeeded"));
+        assertEquals(1L, health.get("automatic_recoveries_failed"));
+        assertEquals(1L, health.get("manual_recovery_required"));
+        assertEquals(2_500L, health.get("observed_unavailability_ms"));
+    }
 }

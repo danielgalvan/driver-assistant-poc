@@ -8,6 +8,11 @@ public final class MonitoringReadiness {
         READY,
         ACCESSIBILITY_NOT_ENABLED,
         ACCESSIBILITY_NOT_CONNECTED,
+        SERVICE_INITIALIZING,
+        PROCESSING_INTERRUPTED,
+        SERVICE_DEGRADED,
+        SERVICE_RECOVERING,
+        MANUAL_RECOVERY_REQUIRED,
         MONITORING_DISABLED,
         OVERLAY_DISABLED,
         DIAGNOSTICS_INACTIVE,
@@ -17,8 +22,27 @@ public final class MonitoringReadiness {
     public static Blocker evaluate(boolean accessibilityEnabled, boolean serviceConnected,
                                    boolean monitoringEnabled, boolean overlayEnabled,
                                    boolean diagnosticsActive, boolean detailedDiagnosticsEnabled) {
+        return evaluate(accessibilityEnabled, serviceConnected, null, monitoringEnabled, overlayEnabled,
+                diagnosticsActive, detailedDiagnosticsEnabled);
+    }
+
+    public static Blocker evaluate(boolean accessibilityEnabled, boolean serviceConnected,
+                                   AccessibilityServiceWatchdog.State serviceHealth,
+                                   boolean monitoringEnabled, boolean overlayEnabled,
+                                   boolean diagnosticsActive, boolean detailedDiagnosticsEnabled) {
         if (!accessibilityEnabled) return Blocker.ACCESSIBILITY_NOT_ENABLED;
         if (!serviceConnected) return Blocker.ACCESSIBILITY_NOT_CONNECTED;
+        if (serviceHealth != null) {
+            switch (serviceHealth) {
+                case INITIALIZING -> { return Blocker.SERVICE_INITIALIZING; }
+                case STALLED -> { return Blocker.PROCESSING_INTERRUPTED; }
+                case DEGRADED -> { return Blocker.SERVICE_DEGRADED; }
+                case RECOVERING -> { return Blocker.SERVICE_RECOVERING; }
+                case MANUAL_RECOVERY_REQUIRED -> { return Blocker.MANUAL_RECOVERY_REQUIRED; }
+                case DISABLED, DISCONNECTED -> { return Blocker.ACCESSIBILITY_NOT_CONNECTED; }
+                case OPERATIONAL -> { }
+            }
+        }
         if (!monitoringEnabled) return Blocker.MONITORING_DISABLED;
         if (!overlayEnabled) return Blocker.OVERLAY_DISABLED;
         if (!diagnosticsActive) return Blocker.DIAGNOSTICS_INACTIVE;

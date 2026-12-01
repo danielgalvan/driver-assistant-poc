@@ -29,6 +29,7 @@ import com.driverassistant.domain.TripOffer;
 import com.driverassistant.lifecycle.OfferLifecycleEvent;
 import com.driverassistant.lifecycle.OfferLifecycleMachine;
 import com.driverassistant.lifecycle.OfferLifecycleState;
+import com.driverassistant.lifecycle.AccessibilityServiceWatchdog;
 import com.driverassistant.lifecycle.UberPageContextDetector;
 import com.driverassistant.lifecycle.UberPageContextTracker;
 import com.driverassistant.diagnostics.BoundedEventQueue;
@@ -60,11 +61,28 @@ public final class UberAccessibilityService extends AccessibilityService {
     private static final int MAX_EVENT_CONTEXT_NODES = 64;
     private static final int MAX_POLL_NODES = 220;
     private static final int MAX_POLL_WINDOWS = 3;
+    private static final long ANALYSIS_HEARTBEAT_INTERVAL_MILLIS = 5_000;
+    private static final long WATCHDOG_INTERVAL_MILLIS = 10_000;
+    private static final long RECOVERY_VERIFY_DELAY_MILLIS = 4_000;
     private static volatile boolean connected;
     private static volatile UberAccessibilityService activeService;
+    private static volatile boolean everConnected;
     private static long nextSimulationSession = -1;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AccessibilityServiceWatchdog serviceWatchdog = new AccessibilityServiceWatchdog();
+    private final AtomicLong connectedAt = new AtomicLong();
+    private final AtomicLong lastInterruptedAt = new AtomicLong();
+    private final AtomicLong lastAccessibilityEventAt = new AtomicLong();
+    private final AtomicLong lastUberEventAt = new AtomicLong();
+    private final AtomicLong lastAnalysisHeartbeatAt = new AtomicLong();
+    private final AtomicLong lastParserProcessedAt = new AtomicLong();
+    private final AtomicLong lastPollCompletedAt = new AtomicLong();
+    private final AtomicLong lastScreenshotRequestedAt = new AtomicLong();
+    private final AtomicLong lastScreenshotCompletedAt = new AtomicLong();
+    private final AtomicLong lastOcrCompletedAt = new AtomicLong();
+    private final AtomicLong activeOcrRequestId = new AtomicLong();
+    private final AtomicLong ocrStartedAt = new AtomicLong();
     private final AtomicBoolean snapshotDrainScheduled = new AtomicBoolean();
     private final ForegroundPollPolicy foregroundPollPolicy = new ForegroundPollPolicy();
     private final BoundedEventQueue<EventRequest> pendingSnapshots = new BoundedEventQueue<>(MAX_PENDING_SNAPSHOTS);
@@ -99,6 +117,14 @@ public final class UberAccessibilityService extends AccessibilityService {
     private volatile long simulationEpoch;
     private volatile boolean paused;
     private volatile boolean shuttingDown;
+    private volatile boolean initializing;
+    private volatile AccessibilityServiceWatchdog.Health lastHealth;
+    private volatile String lastHealthSignature;
+    private volatile long lastHealthTransitionAt;
+    private volatile long recoveryStartedAt;
+    private volatile AccessibilityServiceWatchdog.Component recoveryComponent = AccessibilityServiceWatchdog.Component.NONE;
+    private volatile boolean recoveryFromInterrupt;
+    private volatile boolean manualRecoveryLogged;
     private long simulationSessionId;
     private final ConcurrentHashMap<String, Integer> externalEventCounts = new ConcurrentHashMap<>();
     private volatile long lastExternalSummaryAt;
@@ -116,6 +142,30 @@ public final class UberAccessibilityService extends AccessibilityService {
     private String lastVisualSuppressionReason;
     private long lastVisualSuppressionAt;
     private int suppressedVisualRequests;
+
+    private final Runnable analysisHeartbeat = new Runnable() {
+        @Override public void run() {
+            if (paused || shuttingDown || !connected || config == null || !config.monitoringEnabled()) return;
+            lastAnalysisHeartbeatAt.set(SystemClock.elapsedRealtime());
+            Handler handler = analysisHandler;
+            if (handler != null) handler.postDelayed(this, ANALYSIS_HEARTBEAT_INTERVAL_MILLIS);
+        }
+    };
+
+    private final Runnable healthCheck = new Runnable() {
+        @Override public void run() {
+            if (shuttingDown || !connected || config == null || !config.monitoringEnabled()) return;
+            AccessibilityServiceWatchdog.Health health = evaluateHealth(SystemClock.elapsedRealtime());
+            recordHealthTransition(health);
+            if (health.state() == AccessibilityServiceWatchdog.State.STALLED
+                    || health.state() == AccessibilityServiceWatchdog.State.DEGRADED) {
+                beginInternalRecovery(health, "health_watchdog");
+            }
+            mainHandler.postDelayed(this, WATCHDOG_INTERVAL_MILLIS);
+        }
+    };
+
+    private final Runnable recoveryVerification = this::verifyRecovery;
 
     private static final class EventRequest {
         final int eventType;
@@ -223,6 +273,29 @@ public final class UberAccessibilityService extends AccessibilityService {
         return connected && service != null && !service.paused && !service.shuttingDown;
     }
 
+    /** True while Android has this service instance bound, including a temporary onInterrupt pause. */
+    public static boolean isBound() {
+        UberAccessibilityService service = activeService;
+        return connected && service != null && !service.shuttingDown;
+    }
+
+    public static AccessibilityServiceWatchdog.State healthState() {
+        UberAccessibilityService service = activeService;
+        if (service == null || !connected || service.shuttingDown) {
+            return AccessibilityServiceWatchdog.State.DISCONNECTED;
+        }
+        return service.evaluateHealth(SystemClock.elapsedRealtime()).state();
+    }
+
+    public static AccessibilityServiceWatchdog.Health healthDetails() {
+        UberAccessibilityService service = activeService;
+        if (service == null || !connected || service.shuttingDown) {
+            return new AccessibilityServiceWatchdog.Health(AccessibilityServiceWatchdog.State.DISCONNECTED,
+                    AccessibilityServiceWatchdog.Component.SERVICE, "service_not_bound", 0);
+        }
+        return service.evaluateHealth(SystemClock.elapsedRealtime());
+    }
+
     public static boolean isOverlayVisible() {
         UberAccessibilityService service = activeService;
         return service != null && service.overlay != null && service.overlay.isVisible();
@@ -248,14 +321,20 @@ public final class UberAccessibilityService extends AccessibilityService {
         }
         if (!enabled) {
             service.stopForegroundWatch();
-            service.visualCaptureGeneration.incrementAndGet();
-            if (service.screenshotCaptureSource != null) service.screenshotCaptureSource.cancelPending();
+            service.stopHealthMonitoring();
+            service.cancelRecoveryForMonitoringOff();
+            service.invalidateVisualCaptureRequests();
             service.disableLifecycle("monitoring_disabled");
             service.invalidatePageContext("monitoring_disabled");
             if (service.overlay != null) service.overlay.hide("monitoring_disabled");
         } else {
-            service.startForegroundWatch();
+            if (service.paused) service.recoverFromInterrupt("monitoring_enabled");
+            else {
+                service.startHealthMonitoring();
+                service.startForegroundWatch();
+            }
         }
+        service.recordHealthTransition(service.evaluateHealth(SystemClock.elapsedRealtime()));
     }
 
     public static void refreshOverlayConfiguration() {
@@ -267,8 +346,7 @@ public final class UberAccessibilityService extends AccessibilityService {
                     "monitoring_enabled", service.config.monitoringEnabled(),
                     "overlay_configured", service.config.overlayEnabled()));
         }
-        service.visualCaptureGeneration.incrementAndGet();
-        if (service.screenshotCaptureSource != null) service.screenshotCaptureSource.cancelPending();
+        service.invalidateVisualCaptureRequests();
         if (service.overlay != null) {
             service.overlay.hide("overlay_configuration_changed");
             if (service.config.overlayEnabled()) service.restoreRealOffer();
@@ -292,8 +370,26 @@ public final class UberAccessibilityService extends AccessibilityService {
         mainHandler.removeCallbacks(interruptRecovery);
         paused = false;
         shuttingDown = false;
+        initializing = true;
         activeService = this;
         connected = true;
+        boolean reconnected = everConnected;
+        everConnected = true;
+        long now = SystemClock.elapsedRealtime();
+        connectedAt.set(now);
+        lastInterruptedAt.set(0);
+        lastAnalysisHeartbeatAt.set(0);
+        lastPollStartedAt = 0;
+        lastPollCompletedAt.set(0);
+        lastScreenshotRequestedAt.set(0);
+        lastScreenshotCompletedAt.set(0);
+        lastOcrCompletedAt.set(0);
+        ocrStartedAt.set(0);
+        activeOcrRequestId.set(0);
+        lastHealthSignature = null;
+        lastHealthTransitionAt = now;
+        serviceWatchdog.serviceReconnected();
+        manualRecoveryLogged = false;
         uberPageContext = UberPageContextDetector.Page.UNKNOWN;
         pageContextTracker.reset("service_connected");
         activeOfferEvidence = OfferContextEvidence.none();
@@ -303,14 +399,24 @@ public final class UberAccessibilityService extends AccessibilityService {
         if (lifecycle == null) lifecycle = new OfferLifecycleMachine(config.offerDisappearanceToleranceMillis());
         startAnalysisThread();
         ensureCaptureSources();
-        analysisHandler.post(() -> DiagnosticLogStore.record(this, "DA_ACCESSIBILITY",
-                "SERVICE_CONNECTED", "target=uber_driver"));
+        initializing = false;
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "SERVICE_CONNECTED", "target=uber_driver");
+        if (reconnected) {
+            DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "SERVICE_RECONNECTED",
+                    "connected_elapsed_ms=" + now + "; recovery_attempts=" + serviceWatchdog.attempts());
+        }
         if (captureStore.isActive()) {
             captureStore.record("SERVICE_CONNECTED", DiagnosticCaptureStore.object(
                     "monitoring_enabled", config.monitoringEnabled(),
                     "capture_strategy", config.offerCaptureStrategy().name()));
+            if (reconnected) captureStore.record("SERVICE_RECONNECTED", DiagnosticCaptureStore.object(
+                    "connected_elapsed_ms", now, "monitoring_enabled", config.monitoringEnabled()));
         }
-        if (config.monitoringEnabled()) startForegroundWatch();
+        recordHealthTransition(evaluateHealth(SystemClock.elapsedRealtime()));
+        if (config.monitoringEnabled()) {
+            startHealthMonitoring();
+            startForegroundWatch();
+        }
     }
 
     @Override
@@ -320,6 +426,7 @@ public final class UberAccessibilityService extends AccessibilityService {
         if (paused) return;
         ensureInitialized();
         long receivedAt = SystemClock.elapsedRealtime();
+        lastAccessibilityEventAt.set(receivedAt);
         int eventType = event.getEventType();
         int windowId = event.getWindowId();
         int contentChangeTypes = event.getContentChangeTypes();
@@ -328,6 +435,7 @@ public final class UberAccessibilityService extends AccessibilityService {
                 : Math.max(0, SystemClock.uptimeMillis() - eventTimeUptimeMillis);
         String eventPackage = event.getPackageName() == null ? "unknown" : event.getPackageName().toString();
         boolean uberEvent = UBER_PACKAGE.equals(eventPackage);
+        if (uberEvent) lastUberEventAt.set(receivedAt);
         if (!uberEvent) {
             if (captureStore.isActive()) recordExternalEvent(eventPackage, eventType, windowId);
             if (config != null && config.monitoringEnabled()) requestForegroundPollSoon();
@@ -418,7 +526,8 @@ public final class UberAccessibilityService extends AccessibilityService {
     private void requestSnapshot(EventRequest request) {
         String queueKey = Integer.toString(request.windowId);
         BoundedEventQueue.OfferResult<EventRequest> enqueue = pendingSnapshots.offer(
-                request, request.priority(), queueKey, request.protectedSnapshot());
+                request, request.priority(), queueKey, request.protectedSnapshot(),
+                SystemClock.elapsedRealtime());
         EventRequest dropped = enqueue.dropped();
         if (dropped != null && enqueue.accepted() && captureStore != null && captureStore.isActive()) {
             boolean coalesced = "coalesced_same_window".equals(enqueue.reason());
@@ -555,6 +664,7 @@ public final class UberAccessibilityService extends AccessibilityService {
             long parseStartedAt = SystemClock.elapsedRealtime();
             OfferParseResult result = processSnapshot(request.snapshot, startedAt, request, UBER_PACKAGE,
                     windows, window, monitoringEnabled, queueMillis, treeReadMillis);
+            lastParserProcessedAt.set(SystemClock.elapsedRealtime());
             long parseMillis = SystemClock.elapsedRealtime() - parseStartedAt;
             DiagnosticLogStore.record(this, "DA_ACCESSIBILITY", "SNAPSHOT_TIMING",
                     "source=" + source + "; capture_ms=" + treeReadMillis + "; queue_ms=" + queueMillis
@@ -599,15 +709,18 @@ public final class UberAccessibilityService extends AccessibilityService {
     @Override
     public void onInterrupt() {
         paused = true;
+        long interruptedAt = SystemClock.elapsedRealtime();
+        lastInterruptedAt.set(interruptedAt);
         invalidatePageContext("service_interrupted");
-        visualCaptureGeneration.incrementAndGet();
-        if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
+        invalidateVisualCaptureRequests();
         stopForegroundWatch();
         pendingSnapshots.clear();
         disableLifecycle("service_interrupted");
         hideOverlay("service_interrupted");
-        recordAsync("SERVICE_INTERRUPTED", null);
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "SERVICE_INTERRUPTED",
+                "elapsed_ms=" + interruptedAt);
         if (captureStore != null) captureStore.record("SERVICE_INTERRUPTED", DiagnosticCaptureStore.object());
+        recordHealthTransition(evaluateHealth(interruptedAt));
         mainHandler.removeCallbacks(interruptRecovery);
         mainHandler.postDelayed(interruptRecovery, 1_500);
     }
@@ -617,16 +730,22 @@ public final class UberAccessibilityService extends AccessibilityService {
         shuttingDown = true;
         invalidatePageContext("service_disconnected");
         mainHandler.removeCallbacks(interruptRecovery);
-        visualCaptureGeneration.incrementAndGet();
+        invalidateVisualCaptureRequests();
         if (screenshotCaptureSource != null) screenshotCaptureSource.close();
         if (ocrTextRecognizer != null) ocrTextRecognizer.close();
+        ocrTextRecognizer = null;
+        activeOcrRequestId.set(0);
+        ocrStartedAt.set(0);
         stopForegroundWatch();
+        stopHealthMonitoring();
         pendingSnapshots.clear();
         disableLifecycle("service_disconnected");
         hideOverlay("service_disconnected");
         connected = false;
         if (activeService == this) activeService = null;
-        recordAsync("SERVICE_DISCONNECTED", null);
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "SERVICE_DISCONNECTED",
+                "elapsed_ms=" + SystemClock.elapsedRealtime()
+                        + "; recovery_attempts=" + serviceWatchdog.attempts());
         if (captureStore != null) captureStore.record("SERVICE_DISCONNECTED", DiagnosticCaptureStore.object());
         if (analysisThread != null) analysisThread.quitSafely();
         super.onDestroy();
@@ -634,21 +753,10 @@ public final class UberAccessibilityService extends AccessibilityService {
 
     private void recoverFromInterrupt(String reason) {
         if (shuttingDown || !connected || !paused) return;
-        paused = false;
-        startAnalysisThread();
-        ensureInitialized();
-        ensureCaptureSources();
-        Handler handler = analysisHandler;
-        if (handler != null) handler.post(() -> {
-            lastSnapshotFingerprints.clear();
-            DiagnosticLogStore.record(this, "DA_ACCESSIBILITY", "SERVICE_RESUMED_AFTER_INTERRUPT",
-                    "reason=" + safeReason(reason));
-            if (captureStore != null && captureStore.isActive()) {
-                captureStore.record("SERVICE_RESUMED_AFTER_INTERRUPT", DiagnosticCaptureStore.object(
-                        "reason", safeReason(reason), "monitoring_enabled", config.monitoringEnabled()));
-            }
-        });
-        if (config != null && config.monitoringEnabled()) startForegroundWatch();
+        long now = SystemClock.elapsedRealtime();
+        beginInternalRecovery(new AccessibilityServiceWatchdog.Health(
+                AccessibilityServiceWatchdog.State.STALLED, AccessibilityServiceWatchdog.Component.SERVICE,
+                "service_interrupt", Math.max(0, now - lastInterruptedAt.get())), reason);
     }
 
     private void ensureInitialized() {
@@ -656,11 +764,311 @@ public final class UberAccessibilityService extends AccessibilityService {
         if (captureStore == null) captureStore = DiagnosticCaptureStore.get(this);
         if (lifecycle == null) lifecycle = new OfferLifecycleMachine(config.offerDisappearanceToleranceMillis());
         if (overlay == null) overlay = new OverlayController(this);
-        startAnalysisThread();
         ensureCaptureSources();
     }
 
-    private void startAnalysisThread() {
+    /** Invalidates stale screenshots/OCR results without starting replacement work concurrently. */
+    private void invalidateVisualCaptureRequests() {
+        visualCaptureGeneration.incrementAndGet();
+        if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
+    }
+
+    private AccessibilityServiceWatchdog.Health evaluateHealth(long now) {
+        boolean bound = connected && activeService == this && !shuttingDown;
+        boolean monitoring = config != null && config.monitoringEnabled();
+        boolean screenshotInFlight = screenshotCaptureSource != null && screenshotCaptureSource.isInFlight();
+        long screenshotStarted = screenshotCaptureSource == null ? 0 : screenshotCaptureSource.inFlightStartedAt();
+        return AccessibilityServiceWatchdog.evaluate(new AccessibilityServiceWatchdog.Observation(
+                bound, bound, initializing, paused, monitoring,
+                analysisThread != null && analysisThread.isAlive(), connectedAt.get(), lastAnalysisHeartbeatAt.get(),
+                foregroundPollPolicy.enabled(), foregroundPollPolicy.inFlight(), lastPollStartedAt,
+                lastPollCompletedAt.get(), screenshotInFlight, screenshotStarted,
+                activeOcrRequestId.get() != 0, ocrStartedAt.get(), pendingSnapshots.size(),
+                pendingSnapshots.oldestAgeMillis(now), serviceWatchdog.recoveryInProgress(),
+                serviceWatchdog.manualRecoveryRequired()), now);
+    }
+
+    private void startHealthMonitoring() {
+        if (!connected || shuttingDown || paused || config == null || !config.monitoringEnabled()) return;
+        Handler handler = analysisHandler;
+        if (handler != null) {
+            handler.removeCallbacks(analysisHeartbeat);
+            handler.post(analysisHeartbeat);
+        }
+        mainHandler.removeCallbacks(healthCheck);
+        mainHandler.postDelayed(healthCheck, WATCHDOG_INTERVAL_MILLIS);
+    }
+
+    private void stopHealthMonitoring() {
+        mainHandler.removeCallbacks(healthCheck);
+        mainHandler.removeCallbacks(recoveryVerification);
+        Handler handler = analysisHandler;
+        if (handler != null) handler.removeCallbacks(analysisHeartbeat);
+    }
+
+    private void cancelRecoveryForMonitoringOff() {
+        if (!serviceWatchdog.recoveryInProgress()) return;
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "SERVICE_RECOVERY_CANCELLED",
+                "reason=monitoring_disabled; component=" + recoveryComponent.name()
+                        + "; recovery_attempts=" + serviceWatchdog.attempts());
+        if (captureStore != null && captureStore.isActive()) {
+            captureStore.record("SERVICE_RECOVERY_CANCELLED", DiagnosticCaptureStore.object(
+                    "reason", "monitoring_disabled", "component", recoveryComponent.name(),
+                    "recovery_attempts", serviceWatchdog.attempts()));
+        }
+        serviceWatchdog.recoveryCancelled();
+        recoveryFromInterrupt = false;
+        recoveryComponent = AccessibilityServiceWatchdog.Component.NONE;
+    }
+
+    private void beginInternalRecovery(AccessibilityServiceWatchdog.Health health, String trigger) {
+        if (shuttingDown || !connected || config == null || !config.monitoringEnabled()) return;
+        long now = SystemClock.elapsedRealtime();
+        AccessibilityServiceWatchdog.Recovery decision = serviceWatchdog.beginRecovery(now);
+        if (decision.action() == AccessibilityServiceWatchdog.RecoveryAction.ALREADY_RUNNING
+                || decision.action() == AccessibilityServiceWatchdog.RecoveryAction.WAIT) return;
+        if (decision.action() == AccessibilityServiceWatchdog.RecoveryAction.MANUAL_REQUIRED) {
+            recordManualRecoveryRequired(health.component(), health.reason());
+            recordHealthTransition(evaluateHealth(now));
+            return;
+        }
+
+        recoveryStartedAt = now;
+        recoveryComponent = health.component();
+        recoveryFromInterrupt = paused;
+        mainHandler.removeCallbacks(interruptRecovery);
+        recordRecoveryEvent("SERVICE_RECOVERY_STARTED", health, trigger, decision.attempt(), "started");
+        recordHealthTransition(evaluateHealth(now));
+
+        boolean threadAlive = analysisThread != null && analysisThread.isAlive() && analysisHandler != null;
+        long heartbeatAge = lastAnalysisHeartbeatAt.get() <= 0 ? Long.MAX_VALUE
+                : Math.max(0, now - lastAnalysisHeartbeatAt.get());
+        boolean workerResponsive = threadAlive
+                && (recoveryFromInterrupt || heartbeatAge <= AccessibilityServiceWatchdog.ANALYSIS_HEARTBEAT_TIMEOUT_MILLIS);
+        boolean recovered = false;
+        switch (health.component()) {
+            case SERVICE, INITIALIZATION -> {
+                if (paused) paused = false;
+                if (!threadAlive) {
+                    startAnalysisThread();
+                    recovered = analysisThread != null && analysisThread.isAlive() && analysisHandler != null;
+                } else recovered = workerResponsive;
+                if (recovered) {
+                    ensureInitialized();
+                    lastSnapshotFingerprints.clear();
+                    if (recoveryFromInterrupt) {
+                        activeOfferSnapshot = null;
+                        activeOfferEvidence = OfferContextEvidence.none();
+                        hideOverlay("service_recovery");
+                    }
+                }
+            }
+            case ANALYSIS_THREAD -> {
+                if (!threadAlive) {
+                    pendingSnapshots.clear();
+                    snapshotDrainScheduled.set(false);
+                    activeOfferSnapshot = null;
+                    activeOfferEvidence = OfferContextEvidence.none();
+                    hideOverlay("analysis_thread_recreated");
+                    invalidateVisualCaptureRequests();
+                    startAnalysisThread();
+                    ensureInitialized();
+                    recovered = analysisThread != null && analysisThread.isAlive() && analysisHandler != null;
+                }
+            }
+            case ANALYSIS_HEARTBEAT -> {
+                if (!threadAlive) {
+                    startAnalysisThread();
+                    ensureInitialized();
+                    recovered = analysisThread != null && analysisThread.isAlive() && analysisHandler != null;
+                } else recovered = workerResponsive;
+            }
+            case FOREGROUND_POLL -> {
+                if (workerResponsive) {
+                    if (foregroundPollPolicy.inFlight()) foregroundPollPolicy.recoverStalledFlight();
+                    Handler handler = analysisHandler;
+                    if (handler != null) handler.removeCallbacks(foregroundWatch);
+                    requestForegroundPollSoon();
+                    recovered = true;
+                }
+            }
+            case SCREENSHOT, OCR -> {
+                invalidateVisualCaptureRequests();
+                if (screenshotCaptureSource != null) {
+                    screenshotCaptureSource.expirePending(now,
+                            AccessibilityServiceWatchdog.VISUAL_OPERATION_TIMEOUT_MILLIS);
+                    screenshotCaptureSource.cancelPending();
+                }
+                if (health.component() == AccessibilityServiceWatchdog.Component.OCR) {
+                    if (ocrTextRecognizer != null) ocrTextRecognizer.close();
+                    ocrTextRecognizer = null;
+                    activeOcrRequestId.set(0);
+                    ocrStartedAt.set(0);
+                }
+                if (workerResponsive) {
+                    requestForegroundPollSoon();
+                    recovered = true;
+                }
+            }
+            case SNAPSHOT_QUEUE -> {
+                if (workerResponsive) {
+                    int discarded = pendingSnapshots.size();
+                    pendingSnapshots.clear();
+                    snapshotDrainScheduled.set(false);
+                    if (captureStore != null && captureStore.isActive()) {
+                        captureStore.record("SERVICE_RECOVERY_QUEUE_CLEARED", DiagnosticCaptureStore.object(
+                                "discarded_snapshots", discarded, "reason", "stale_queue"));
+                    }
+                    requestForegroundPollSoon();
+                    recovered = true;
+                }
+            }
+            case NONE -> recovered = workerResponsive;
+        }
+
+        if (!recovered) {
+            AccessibilityServiceWatchdog.Recovery failed = serviceWatchdog.recoveryFailed(now);
+            recordRecoveryEvent("SERVICE_RECOVERY_FAILED", health, trigger, decision.attempt(),
+                    recoveryFailureReason(health.component(), threadAlive, workerResponsive));
+            if (failed.action() == AccessibilityServiceWatchdog.RecoveryAction.MANUAL_REQUIRED) {
+                recordManualRecoveryRequired(health.component(), "bounded_recovery_exhausted");
+            }
+            recoveryFromInterrupt = false;
+            recordHealthTransition(evaluateHealth(now));
+            return;
+        }
+
+        initializing = false;
+        if (config.monitoringEnabled()) {
+            startHealthMonitoring();
+            startForegroundWatch();
+            requestForegroundPollSoon();
+        }
+        if (recoveryFromInterrupt) {
+            DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "SERVICE_RESUMED_AFTER_INTERRUPT",
+                    "reason=" + safeReason(trigger));
+            if (captureStore != null && captureStore.isActive()) {
+                captureStore.record("SERVICE_RESUMED_AFTER_INTERRUPT", DiagnosticCaptureStore.object(
+                        "reason", safeReason(trigger), "monitoring_enabled", config.monitoringEnabled()));
+            }
+        }
+        mainHandler.removeCallbacks(recoveryVerification);
+        mainHandler.postDelayed(recoveryVerification, RECOVERY_VERIFY_DELAY_MILLIS);
+    }
+
+    private void verifyRecovery() {
+        if (!serviceWatchdog.recoveryInProgress() || shuttingDown || !connected) return;
+        long now = SystemClock.elapsedRealtime();
+        boolean heartbeatResponded = analysisThread != null && analysisThread.isAlive()
+                && lastAnalysisHeartbeatAt.get() > recoveryStartedAt
+                && now - lastAnalysisHeartbeatAt.get() <= AccessibilityServiceWatchdog.ANALYSIS_HEARTBEAT_TIMEOUT_MILLIS;
+        boolean pollResponded = config == null || !config.monitoringEnabled()
+                || lastPollCompletedAt.get() > recoveryStartedAt && !foregroundPollPolicy.inFlight();
+        if (heartbeatResponded && pollResponded) {
+            serviceWatchdog.recoverySucceeded();
+            manualRecoveryLogged = false;
+            recordRecoveryEvent("SERVICE_RECOVERY_COMPLETED", null, "watchdog_verification", 0,
+                    "verified_heartbeat_and_poll");
+            recoveryFromInterrupt = false;
+            recoveryComponent = AccessibilityServiceWatchdog.Component.NONE;
+            recordHealthTransition(evaluateHealth(now));
+            return;
+        }
+        AccessibilityServiceWatchdog.Health health = evaluateHealth(now);
+        AccessibilityServiceWatchdog.Recovery failed = serviceWatchdog.recoveryFailed(now);
+        recordRecoveryEvent("SERVICE_RECOVERY_FAILED", health, "watchdog_verification",
+                serviceWatchdog.attempts(), "verification_timeout");
+        recoveryFromInterrupt = false;
+        if (failed.action() == AccessibilityServiceWatchdog.RecoveryAction.MANUAL_REQUIRED) {
+            recordManualRecoveryRequired(recoveryComponent, "verification_attempts_exhausted");
+        }
+        recordHealthTransition(evaluateHealth(now));
+    }
+
+    private void recordHealthTransition(AccessibilityServiceWatchdog.Health health) {
+        if (health == null) return;
+        long now = SystemClock.elapsedRealtime();
+        String signature = health.state().name() + "|" + health.component().name() + "|" + health.reason();
+        if (signature.equals(lastHealthSignature)) return;
+        AccessibilityServiceWatchdog.Health previous = lastHealth;
+        long previousStateDuration = lastHealthTransitionAt <= 0 ? 0 : Math.max(0, now - lastHealthTransitionAt);
+        lastHealth = health;
+        lastHealthSignature = signature;
+        lastHealthTransitionAt = now;
+        JSONObject details = DiagnosticCaptureStore.object(
+                "previous_state", previous == null ? "UNKNOWN" : previous.state().name(),
+                "new_state", health.state().name(), "component", health.component().name(),
+                "reason", health.reason(), "inactive_ms", health.inactiveMillis(),
+                "duration_since_previous_state_ms", previousStateDuration,
+                "recovery_attempt", serviceWatchdog.attempts(),
+                "manual_recovery_required", serviceWatchdog.manualRecoveryRequired(),
+                "monitoring_enabled", config != null && config.monitoringEnabled(),
+                "queue_depth", pendingSnapshots.size(),
+                "queue_oldest_age_ms", pendingSnapshots.oldestAgeMillis(now),
+                "connected_elapsed_ms", connectedAt.get(), "interrupted_elapsed_ms", lastInterruptedAt.get(),
+                "last_accessibility_event_elapsed_ms", lastAccessibilityEventAt.get(),
+                "last_uber_event_elapsed_ms", lastUberEventAt.get(),
+                "last_parser_processed_elapsed_ms", lastParserProcessedAt.get(),
+                "last_poll_started_elapsed_ms", lastPollStartedAt,
+                "last_poll_completed_elapsed_ms", lastPollCompletedAt.get(),
+                "last_screenshot_requested_elapsed_ms", lastScreenshotRequestedAt.get(),
+                "last_screenshot_completed_elapsed_ms", lastScreenshotCompletedAt.get(),
+                "last_ocr_completed_elapsed_ms", lastOcrCompletedAt.get(),
+                "analysis_thread_alive", analysisThread != null && analysisThread.isAlive(),
+                "poll_enabled", foregroundPollPolicy.enabled(), "poll_in_flight", foregroundPollPolicy.inFlight(),
+                "screenshot_in_flight", screenshotCaptureSource != null && screenshotCaptureSource.isInFlight(),
+                "ocr_in_flight", activeOcrRequestId.get() != 0);
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "SERVICE_HEALTH_CHANGED", details.toString());
+        if (captureStore != null && captureStore.isActive()) captureStore.record("SERVICE_HEALTH_CHANGED", details);
+        if (health.state() == AccessibilityServiceWatchdog.State.STALLED) {
+            String event = switch (health.component()) {
+                case ANALYSIS_HEARTBEAT, ANALYSIS_THREAD -> "PROCESSING_THREAD_STALLED";
+                case FOREGROUND_POLL -> "FOREGROUND_POLL_STALLED";
+                case SCREENSHOT -> "SCREENSHOT_OPERATION_TIMEOUT";
+                case OCR -> "OCR_OPERATION_TIMEOUT";
+                default -> "SERVICE_HEARTBEAT_TIMEOUT";
+            };
+            DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", event,
+                    "component=" + health.component().name() + "; reason=" + safeReason(health.reason())
+                            + "; inactive_ms=" + health.inactiveMillis());
+            if (captureStore != null && captureStore.isActive()) captureStore.record(event, details);
+        }
+    }
+
+    private void recordRecoveryEvent(String kind, AccessibilityServiceWatchdog.Health health,
+                                     String trigger, int attempt, String result) {
+        AccessibilityServiceWatchdog.Component component = health == null ? recoveryComponent : health.component();
+        JSONObject details = DiagnosticCaptureStore.object("state", health == null ? "RECOVERING" : health.state().name(),
+                "component", component.name(), "reason", health == null ? "recovery_verification" : health.reason(),
+                "trigger", safeReason(trigger), "attempt", attempt, "result", safeReason(result),
+                "elapsed_since_start_ms", recoveryStartedAt <= 0 ? 0
+                        : Math.max(0, SystemClock.elapsedRealtime() - recoveryStartedAt));
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", kind,
+                details.toString());
+        if (captureStore != null && captureStore.isActive()) captureStore.record(kind, details);
+    }
+
+    private void recordManualRecoveryRequired(AccessibilityServiceWatchdog.Component component, String reason) {
+        if (manualRecoveryLogged) return;
+        manualRecoveryLogged = true;
+        JSONObject details = DiagnosticCaptureStore.object("component", component.name(),
+                "reason", safeReason(reason), "recovery_attempts", serviceWatchdog.attempts(),
+                "manual_action", "toggle_accessibility_service_in_android_settings");
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "SERVICE_MANUAL_RECOVERY_REQUIRED",
+                details.toString());
+        if (captureStore != null && captureStore.isActive()) {
+            captureStore.record("SERVICE_MANUAL_RECOVERY_REQUIRED", details);
+        }
+    }
+
+    private static String recoveryFailureReason(AccessibilityServiceWatchdog.Component component,
+                                                boolean threadAlive, boolean workerResponsive) {
+        if (!threadAlive) return "analysis_thread_could_not_be_started";
+        if (!workerResponsive) return "live_analysis_thread_not_responsive_safe_restart_denied";
+        return "component_recovery_not_confirmed_" + component.name().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private synchronized void startAnalysisThread() {
         if (analysisThread != null && analysisThread.isAlive() && analysisHandler != null) return;
         analysisThread = new HandlerThread("driver-offer-analysis");
         analysisThread.start();
@@ -690,6 +1098,13 @@ public final class UberAccessibilityService extends AccessibilityService {
     private void requestVisualCaptureOnAnalysis(int windowId, String trigger, OfferParseResult accessibilityResult,
                                                 boolean authoritative, long sourceStartedAt) {
         if (paused || shuttingDown || !connected || config == null || !config.monitoringEnabled()) return;
+        if (activeOcrRequestId.get() != 0) {
+            recordVisualEvent("OCR_CAPTURE_SKIPPED", DiagnosticCaptureStore.object(
+                    "trigger", trigger, "window_id", windowId,
+                    "reason", "previous_ocr_still_in_flight",
+                    "active_capture_id", activeOcrRequestId.get()));
+            return;
+        }
         OfferCaptureStrategy strategy = config.offerCaptureStrategy();
         boolean accessibilityAccepted = accessibilityResult != null && accessibilityResult.accepted();
         if (!captureCoordinator.shouldRequestVisual(strategy, accessibilityAccepted, true, true)) return;
@@ -712,7 +1127,9 @@ public final class UberAccessibilityService extends AccessibilityService {
                 "accessibility_accepted", accessibilityAccepted,
                 "accessibility_rejection", accessibilityResult == null ? null : accessibilityResult.rejectionReason(),
                 "overlay_configured", config.overlayEnabled()));
+        lastScreenshotRequestedAt.set(requestedAt);
         screenshotCaptureSource.capture(windowId, trigger, capture -> {
+            lastScreenshotCompletedAt.set(SystemClock.elapsedRealtime());
             if (!capture.succeeded()) {
                 recordVisualCaptureFailure(capture.failureReason, windowId, trigger, strategy);
                 return;
@@ -733,15 +1150,31 @@ public final class UberAccessibilityService extends AccessibilityService {
             }
             Bitmap bitmap = capture.bitmap;
             long imageCapturedAt = capturedAt;
+            if (!activeOcrRequestId.compareAndSet(0, requestId)) {
+                bitmap.recycle();
+                recordVisualEvent("OCR_CAPTURE_SKIPPED", DiagnosticCaptureStore.object(
+                        "capture_id", requestId, "trigger", trigger, "window_id", windowId,
+                        "reason", "previous_ocr_still_in_flight",
+                        "active_capture_id", activeOcrRequestId.get()));
+                return;
+            }
+            ocrStartedAt.set(capturedAt);
             ocrTextRecognizer.process(bitmap, command -> {
                 Handler callbackHandler = analysisHandler;
                 if (callbackHandler == null || !callbackHandler.post(command)) mainHandler.post(command);
             }, new OcrTextRecognizer.Callback() {
                 @Override public void onSuccess(OcrTextRecognizer.Recognition recognition) {
                     try {
-                        processVisualRecognition(requestId, trigger, strategy, capture, recognition,
-                                accessibilityResult, authoritative, sourceStartedAt, requestedAt,
-                                imageCapturedAt, generation);
+                        if (activeOcrRequestId.compareAndSet(requestId, 0)) {
+                            ocrStartedAt.set(0);
+                            lastOcrCompletedAt.set(SystemClock.elapsedRealtime());
+                            processVisualRecognition(requestId, trigger, strategy, capture, recognition,
+                                    accessibilityResult, authoritative, sourceStartedAt, requestedAt,
+                                    imageCapturedAt, generation);
+                        } else {
+                            recordVisualEvent("OCR_RESULT_DISCARDED", DiagnosticCaptureStore.object(
+                                    "capture_id", requestId, "reason", "ocr_result_from_expired_operation"));
+                        }
                     } finally {
                         if (!bitmap.isRecycled()) bitmap.recycle();
                     }
@@ -749,12 +1182,19 @@ public final class UberAccessibilityService extends AccessibilityService {
 
                 @Override public void onFailure(String reason, long processingMillis) {
                     try {
-                        recordVisualEvent("OCR_RECOGNITION_FAILED", DiagnosticCaptureStore.object(
-                                "capture_id", requestId, "reason", safeReason(reason),
-                                "capture_ms", capture.captureMillis, "processing_ms", processingMillis,
-                                "total_ms", Math.max(0, SystemClock.elapsedRealtime() - requestedAt)));
-                        DiagnosticLogStore.record(UberAccessibilityService.this, "DA_OCR", "OCR_FAILED",
-                                "reason=" + safeReason(reason) + "; processing_ms=" + processingMillis);
+                        if (activeOcrRequestId.compareAndSet(requestId, 0)) {
+                            ocrStartedAt.set(0);
+                            lastOcrCompletedAt.set(SystemClock.elapsedRealtime());
+                            recordVisualEvent("OCR_RECOGNITION_FAILED", DiagnosticCaptureStore.object(
+                                    "capture_id", requestId, "reason", safeReason(reason),
+                                    "capture_ms", capture.captureMillis, "processing_ms", processingMillis,
+                                    "total_ms", Math.max(0, SystemClock.elapsedRealtime() - requestedAt)));
+                            DiagnosticLogStore.record(UberAccessibilityService.this, "DA_ACCESSIBILITY", "OCR_FAILED",
+                                    "reason=" + safeReason(reason) + "; processing_ms=" + processingMillis);
+                        } else {
+                            recordVisualEvent("OCR_RESULT_DISCARDED", DiagnosticCaptureStore.object(
+                                    "capture_id", requestId, "reason", "ocr_failure_from_expired_operation"));
+                        }
                     } finally {
                         if (!bitmap.isRecycled()) bitmap.recycle();
                     }
@@ -1031,8 +1471,7 @@ public final class UberAccessibilityService extends AccessibilityService {
         if (currentObserved == UberPageContextDetector.Page.OTHER
                 && previous != UberPageContextDetector.Page.OTHER) {
             recordPageContextInvalidation("selected_non_home_tab", source);
-            visualCaptureGeneration.incrementAndGet();
-            if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
+            invalidateVisualCaptureRequests();
             activeOfferEvidence = OfferContextEvidence.none();
             disableLifecycleOnAnalysis("uber_page_other");
             hideOverlay("uber_page_not_home");
@@ -1087,8 +1526,7 @@ public final class UberAccessibilityService extends AccessibilityService {
         if (transition.state() == OfferLifecycleState.OFFER_DISAPPEARED) {
             activeOfferSnapshot = null;
             activeOfferEvidence = OfferContextEvidence.none();
-            visualCaptureGeneration.incrementAndGet();
-            if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
+            invalidateVisualCaptureRequests();
             hideOverlay("offer_disappeared");
             DiagnosticLogStore.recordProcessingTime(this, SystemClock.elapsedRealtime() - startedAt);
             return new OfferApplicationResult(true, true, false, "offer_disappeared");
@@ -1186,8 +1624,7 @@ public final class UberAccessibilityService extends AccessibilityService {
             if (event.state() == OfferLifecycleState.OFFER_DISAPPEARED) {
                 activeOfferSnapshot = null;
                 activeOfferEvidence = OfferContextEvidence.none();
-                visualCaptureGeneration.incrementAndGet();
-                if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
+                invalidateVisualCaptureRequests();
                 hideOverlay("offer_disappeared");
             }
         }
@@ -1219,8 +1656,7 @@ public final class UberAccessibilityService extends AccessibilityService {
                 hideOverlay("uber_context_continuity_lost");
             }
             if (!uberVisible) {
-                visualCaptureGeneration.incrementAndGet();
-                if (screenshotCaptureSource != null) screenshotCaptureSource.cancelPending();
+                invalidateVisualCaptureRequests();
                 if (captureStore != null && captureStore.isActive()) {
                     long now = SystemClock.elapsedRealtime();
                     if (now - lastPollStatusAt >= 5_000) {
@@ -1355,6 +1791,7 @@ public final class UberAccessibilityService extends AccessibilityService {
             }
         } finally {
             if (windows != null) windows.recycle();
+            lastPollCompletedAt.set(SystemClock.elapsedRealtime());
             long delay = foregroundPollPolicy.finish(uberVisible, relevantSnapshotChanged);
             if (pollRequestedSoon.getAndSet(false)) delay = Math.min(delay, fastPollDelayMillis());
             Handler handler = analysisHandler;

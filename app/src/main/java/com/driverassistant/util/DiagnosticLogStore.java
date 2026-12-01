@@ -2,6 +2,7 @@ package com.driverassistant.util;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.annotation.SuppressLint;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -48,12 +49,21 @@ public final class DiagnosticLogStore {
     private DiagnosticLogStore() { }
 
     public static void record(Context context, String tag, String code, String detail) {
+        recordInternal(context, tag, code, detail, false);
+    }
+
+    /** Writes an important state change promptly even when detailed capture is not active. */
+    public static void recordCritical(Context context, String tag, String code, String detail) {
+        recordInternal(context, tag, code, detail, true);
+    }
+
+    private static void recordInternal(Context context, String tag, String code, String detail, boolean critical) {
         initialize(context);
         String safeTag = knownTag(tag) ? tag : "DA_ACCESSIBILITY";
         String safeDetail = detail == null ? "" : detail.trim();
         String rateKey = safeTag + "|" + code + ("OFFER_PROCESSING_TIME".equals(code) ? "" : "|" + safeDetail);
         long now = System.currentTimeMillis();
-        if (!RATE_LIMITER.allow(rateKey, now)) return;
+        if (!critical && !RATE_LIMITER.allow(rateKey, now)) return;
         String category = "DA_PARSER".equals(safeTag) || "DA_OFFER".equals(safeTag)
                 || "DA_CALCULATOR".equals(safeTag) ? "NEGOCIO" : "TÉCNICO";
         String line = timestamp(now) + " | " + category + " | " + code
@@ -62,7 +72,8 @@ public final class DiagnosticLogStore {
         synchronized (LOCK) {
             BUFFER.add(line);
             lastEvent = line;
-            schedulePersistLocked();
+            if (critical) persistCriticalLocked();
+            else schedulePersistLocked();
         }
     }
 
@@ -230,20 +241,32 @@ public final class DiagnosticLogStore {
 
     private static void schedulePersistLocked() {
         if (persistTask != null) return;
-        persistTask = () -> {
-            synchronized (LOCK) {
-                preferences.edit()
-                        .putString(EVENTS, String.join("\n", BUFFER.snapshot()))
-                        .putInt(OFFER_COUNT, offerCount)
-                        .putInt(INCOMPLETE_COUNT, incompleteOfferCount)
-                        .putString(LAST_OFFER, lastOffer)
-                        .putString(LAST_UBER_EVENT, lastUberEvent)
-                        .putBoolean(UBER_DETECTED, uberPreviouslyDetected)
-                        .apply();
-                persistTask = null;
-            }
-        };
+        persistTask = () -> persist(false);
         WORKER.postDelayed(persistTask, PERSIST_DELAY_MILLIS);
+    }
+
+    private static void persistCriticalLocked() {
+        if (persistTask != null) WORKER.removeCallbacks(persistTask);
+        persistTask = () -> persist(true);
+        WORKER.post(persistTask);
+    }
+
+    // Critical transitions commit on the diagnostics worker, never on the UI or accessibility callback thread.
+    @SuppressLint("ApplySharedPref")
+    private static void persist(boolean synchronousOnWorker) {
+        synchronized (LOCK) {
+            if (preferences == null) { persistTask = null; return; }
+            SharedPreferences.Editor editor = preferences.edit()
+                    .putString(EVENTS, String.join("\n", BUFFER.snapshot()))
+                    .putInt(OFFER_COUNT, offerCount)
+                    .putInt(INCOMPLETE_COUNT, incompleteOfferCount)
+                    .putString(LAST_OFFER, lastOffer)
+                    .putString(LAST_UBER_EVENT, lastUberEvent)
+                    .putBoolean(UBER_DETECTED, uberPreviouslyDetected);
+            if (synchronousOnWorker) editor.commit();
+            else editor.apply();
+            persistTask = null;
+        }
     }
 
     private static HandlerThread startWorker() {

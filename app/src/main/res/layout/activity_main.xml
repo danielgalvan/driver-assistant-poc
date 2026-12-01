@@ -62,6 +62,8 @@
                     android:textStyle="bold" />
                 <TextView android:id="@+id/accessibility_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/permission_status" style="@style/StatusLine" />
+                <TextView android:id="@+id/service_health_status" style="@style/StatusLine" />
+                <TextView android:id="@+id/battery_optimization_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/monitoring_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/uber_seen_status" style="@style/StatusLine" />
                 <TextView android:id="@+id/uber_status" style="@style/StatusLine" />

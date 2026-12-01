@@ -46,6 +46,13 @@ public final class DiagnosticSessionSummary {
     private long nativeHeapMaxBytes;
     private long nativeHeapLastBytes;
     private String stopReason;
+    private long serviceInterruptions;
+    private long serviceDisconnections;
+    private long automaticRecoverySuccesses;
+    private long automaticRecoveryFailures;
+    private long manualRecoveryRequiredCount;
+    private long observedUnavailableMillis;
+    private long unavailableSince = -1;
 
     public void accept(String kind, long elapsedMillis, Map<String, String> details) {
         if (kind == null) return;
@@ -74,7 +81,9 @@ public final class DiagnosticSessionSummary {
             case "OCR_OFFER_DETECTION" -> acceptCandidateDetection(values);
             case "PARSER_RESULT" -> acceptParserResult(values);
             case "PROCESSING_EXCEPTION", "POLL_EXCEPTION", "OCR_RECOGNITION_FAILED",
-                    "OCR_CAPTURE_FAILED", "OVERLAY_ERROR", "WINDOW_METADATA_ERROR" -> increment(failuresByKind, kind);
+                    "OCR_CAPTURE_FAILED", "OVERLAY_ERROR", "WINDOW_METADATA_ERROR",
+                    "SERVICE_HEARTBEAT_TIMEOUT", "PROCESSING_THREAD_STALLED", "FOREGROUND_POLL_STALLED",
+                    "OCR_OPERATION_TIMEOUT", "SCREENSHOT_OPERATION_TIMEOUT" -> increment(failuresByKind, kind);
             case "OCR_RESULT_DISCARDED", "SNAPSHOT_QUEUE_RESULT", "EVENT_QUEUE_OVERFLOW",
                     "TREE_NOT_CAPTURED" -> acceptDiscard(kind, values);
             case "OCR_RECOGNITION" -> addTime(ocrInferenceTimes, number(values, "processing_ms", -1));
@@ -84,7 +93,21 @@ public final class DiagnosticSessionSummary {
                     number(values, "event_to_overlay_request_ms", -1));
             case "RUNTIME_HEALTH" -> acceptRuntimeHealth(values);
             case "SERVICE_CONNECTED", "SERVICE_INTERRUPTED", "SERVICE_RESUMED_AFTER_INTERRUPT",
-                    "SERVICE_DISCONNECTED" -> increment(serviceEvents, kind);
+                    "SERVICE_DISCONNECTED", "SERVICE_RECONNECTED" -> acceptServiceLifecycle(kind, elapsedMillis);
+            case "SERVICE_RECOVERY_STARTED", "SERVICE_RECOVERY_CANCELLED" -> increment(serviceEvents, kind);
+            case "SERVICE_HEALTH_CHANGED" -> acceptServiceHealthChange(values, elapsedMillis);
+            case "SERVICE_RECOVERY_COMPLETED" -> {
+                automaticRecoverySuccesses++;
+                increment(serviceEvents, kind);
+            }
+            case "SERVICE_RECOVERY_FAILED" -> {
+                automaticRecoveryFailures++;
+                increment(serviceEvents, kind);
+            }
+            case "SERVICE_MANUAL_RECOVERY_REQUIRED" -> {
+                manualRecoveryRequiredCount++;
+                increment(serviceEvents, kind);
+            }
             default -> { }
         }
     }
@@ -209,7 +232,39 @@ public final class DiagnosticSessionSummary {
                 "java_heap_used_bytes", Map.of("maximum", javaHeapMaxBytes, "last", javaHeapLastBytes),
                 "native_heap_allocated_bytes", Map.of("maximum", nativeHeapMaxBytes, "last", nativeHeapLastBytes)));
         result.put("service_lifecycle", new TreeMap<>(serviceEvents));
+        result.put("service_health", Map.of(
+                "interruptions", serviceInterruptions,
+                "disconnections", serviceDisconnections,
+                "automatic_recoveries_succeeded", automaticRecoverySuccesses,
+                "automatic_recoveries_failed", automaticRecoveryFailures,
+                "manual_recovery_required", manualRecoveryRequiredCount,
+                "observed_unavailability_ms", observedUnavailableMillis
+                        + (unavailableSince < 0 ? 0 : Math.max(0, durationMillis - unavailableSince))));
         return result;
+    }
+
+    private void acceptServiceLifecycle(String kind, long elapsedMillis) {
+        increment(serviceEvents, kind);
+        if ("SERVICE_INTERRUPTED".equals(kind)) serviceInterruptions++;
+        if ("SERVICE_DISCONNECTED".equals(kind)) serviceDisconnections++;
+        if (("SERVICE_INTERRUPTED".equals(kind) || "SERVICE_DISCONNECTED".equals(kind))
+                && unavailableSince < 0) unavailableSince = Math.max(0, elapsedMillis);
+    }
+
+    private void acceptServiceHealthChange(Map<String, String> values, long elapsedMillis) {
+        increment(serviceEvents, "SERVICE_HEALTH_CHANGED");
+        String next = values.get("new_state");
+        if (isUnavailable(next) && unavailableSince < 0) unavailableSince = Math.max(0, elapsedMillis);
+        if ("OPERATIONAL".equals(next) && unavailableSince >= 0) {
+            observedUnavailableMillis += Math.max(0, elapsedMillis - unavailableSince);
+            unavailableSince = -1;
+        }
+    }
+
+    private static boolean isUnavailable(String state) {
+        return "DISCONNECTED".equals(state) || "DEGRADED".equals(state)
+                || "STALLED".equals(state) || "RECOVERING".equals(state)
+                || "MANUAL_RECOVERY_REQUIRED".equals(state);
     }
 
     private static long offerId(Map<String, String> values) {

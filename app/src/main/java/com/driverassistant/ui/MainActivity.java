@@ -32,8 +32,10 @@ import com.driverassistant.domain.IndicatorResult;
 import com.driverassistant.domain.RideMetrics;
 import com.driverassistant.domain.Signal;
 import com.driverassistant.domain.TripOffer;
-import com.driverassistant.lifecycle.MonitoringActivationPolicy;
 import com.driverassistant.lifecycle.MonitoringReadiness;
+import com.driverassistant.lifecycle.MonitoringActivationPolicy;
+import com.driverassistant.lifecycle.AccessibilityServiceWatchdog;
+import com.driverassistant.lifecycle.PreparationContinuation;
 import com.driverassistant.util.DiagnosticLogStore;
 import com.driverassistant.util.DiagnosticCaptureStore;
 import com.google.android.material.card.MaterialCardView;
@@ -43,6 +45,7 @@ import android.os.Bundle;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 
 import java.util.List;
 import java.util.Locale;
@@ -81,25 +84,27 @@ public final class MainActivity extends AppCompatActivity {
     private MaterialButton captureExportButton;
     private MaterialButton captureLimitButton;
     private boolean captureExportInProgress;
-    private boolean prepareAfterAccessibilitySettings;
-    private int accessibilityReconnectAttempts;
+    private PreparationContinuation preparationContinuation = new PreparationContinuation();
     private MaterialCardView simulationCard;
     private LinearLayout simulationContent;
+    private TextView healthStatus;
+    private TextView batteryOptimizationStatus;
 
     private final Runnable accessibilityReconnectCheck = new Runnable() {
         @Override public void run() {
-            if (!prepareAfterAccessibilitySettings) return;
-            if (isAccessibilityServiceEnabled() && UberAccessibilityService.isConnected()) {
-                prepareAfterAccessibilitySettings = false;
+            if (!preparationContinuation.pending()) return;
+            if (isAccessibilityServiceEnabled() && UberAccessibilityService.isBound()
+                    && UberAccessibilityService.healthState() == AccessibilityServiceWatchdog.State.OPERATIONAL) {
+                preparationContinuation.complete();
                 completePreparation();
                 return;
             }
-            accessibilityReconnectAttempts++;
-            if (accessibilityReconnectAttempts < 20) {
+            int attempts = preparationContinuation.recordReconnectCheck();
+            if (attempts < 60) {
                 handler.postDelayed(this, 500);
                 return;
             }
-            prepareAfterAccessibilitySettings = false;
+            preparationContinuation.cancel();
             refreshScreen();
             Toast.makeText(MainActivity.this, R.string.prepare_service_still_disconnected,
                     Toast.LENGTH_LONG).show();
@@ -116,12 +121,20 @@ public final class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            preparationContinuation = new PreparationContinuation(new PreparationContinuation.Snapshot(
+                    savedInstanceState.getBoolean("prepare_after_accessibility_settings", false),
+                    savedInstanceState.getInt("accessibility_reconnect_attempts", 0),
+                    savedInstanceState.getBoolean("preparation_awaiting_health", false)));
+        }
         setContentView(R.layout.activity_main);
         config = new ConfigRepository(this);
         captureStore = DiagnosticCaptureStore.get(this);
 
         accessibilityStatus = findViewById(R.id.accessibility_status);
         permissionStatus = findViewById(R.id.permission_status);
+        healthStatus = findViewById(R.id.service_health_status);
+        batteryOptimizationStatus = findViewById(R.id.battery_optimization_status);
         monitoringStatus = findViewById(R.id.monitoring_status);
         toggleMonitoringButton = findViewById(R.id.toggle_monitoring_button);
         preparationStatus = findViewById(R.id.preparation_status);
@@ -167,8 +180,7 @@ public final class MainActivity extends AppCompatActivity {
         super.onResume();
         handler.removeCallbacks(refreshTask);
         handler.post(refreshTask);
-        if (prepareAfterAccessibilitySettings) {
-            accessibilityReconnectAttempts = 0;
+        if (preparationContinuation.pending()) {
             handler.removeCallbacks(accessibilityReconnectCheck);
             handler.postDelayed(accessibilityReconnectCheck, 400);
         }
@@ -180,21 +192,33 @@ public final class MainActivity extends AppCompatActivity {
         super.onPause();
     }
 
+    @Override protected void onSaveInstanceState(Bundle outState) {
+        PreparationContinuation.Snapshot snapshot = preparationContinuation.snapshot();
+        outState.putBoolean("prepare_after_accessibility_settings", snapshot.pending());
+        outState.putInt("accessibility_reconnect_attempts", snapshot.reconnectAttempts());
+        outState.putBoolean("preparation_awaiting_health", snapshot.awaitingHealth());
+        super.onSaveInstanceState(outState);
+    }
+
     private void refreshScreen() {
         boolean enabledInSettings = isAccessibilityServiceEnabled();
-        boolean serviceConnected = UberAccessibilityService.isConnected();
+        boolean serviceConnected = UberAccessibilityService.isBound();
+        AccessibilityServiceWatchdog.State health = enabledInSettings
+                ? UberAccessibilityService.healthState() : AccessibilityServiceWatchdog.State.DISABLED;
         boolean monitoring = config.monitoringEnabled();
 
         accessibilityStatus.setText(getString(R.string.status_accessibility,
                 serviceConnected ? getString(R.string.yes) : getString(R.string.no)));
         permissionStatus.setText(getString(R.string.permission_status,
                 enabledInSettings ? getString(R.string.enabled) : getString(R.string.disabled)));
+        boolean internallyOperational = health == AccessibilityServiceWatchdog.State.OPERATIONAL;
         String monitoringLabel = monitoring
-                ? serviceConnected ? getString(R.string.enabled) : getString(R.string.monitoring_not_operational)
+                ? serviceConnected && internallyOperational ? getString(R.string.enabled)
+                : getString(R.string.monitoring_not_operational)
                 : getString(R.string.disabled);
         monitoringStatus.setText(getString(R.string.status_monitoring, monitoringLabel));
         monitoringStatus.setTextColor(getColor(monitoring
-                ? serviceConnected ? R.color.signal_green : R.color.signal_red
+                ? serviceConnected && internallyOperational ? R.color.signal_green : R.color.signal_red
                 : R.color.brand_primary_dark));
         monitoringStatus.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
         int monitoringButtonLabel = monitoring
@@ -206,12 +230,25 @@ public final class MainActivity extends AppCompatActivity {
         toggleMonitoringButton.setBackgroundTintList(ColorStateList.valueOf(getColor(
                 monitoring ? R.color.signal_red : R.color.action_green)));
         toggleMonitoringButton.setTextColor(getColor(android.R.color.white));
-        MonitoringReadiness.Blocker readiness = currentReadiness(enabledInSettings, serviceConnected);
+        MonitoringReadiness.Blocker readiness = currentReadiness(enabledInSettings, serviceConnected, health);
         preparationStatus.setText(readinessMessage(readiness));
         preparationStatus.setTextColor(getColor(readiness == MonitoringReadiness.Blocker.READY
                 ? R.color.signal_green : R.color.signal_red));
         prepareForTestButton.setText(readiness == MonitoringReadiness.Blocker.READY
                 ? R.string.prepare_for_test_ready : R.string.prepare_for_test);
+        healthStatus.setText(getString(R.string.service_health_status, getString(healthMessage(health))));
+        healthStatus.setTextColor(getColor(internallyOperational ? R.color.signal_green : R.color.signal_red));
+        Boolean ignoringBatteryOptimizations = null;
+        try {
+            PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+            if (powerManager != null) {
+                ignoringBatteryOptimizations = powerManager.isIgnoringBatteryOptimizations(getPackageName());
+            }
+        } catch (RuntimeException ignored) { }
+        batteryOptimizationStatus.setText(getString(R.string.battery_optimization_status,
+                getString(ignoringBatteryOptimizations == null ? R.string.battery_optimization_unavailable
+                        : ignoringBatteryOptimizations ? R.string.battery_optimization_exempt
+                        : R.string.battery_optimization_standard)));
         uberSeenStatus.setText(getString(R.string.uber_seen_before,
                 DiagnosticLogStore.uberDetected(this) ? getString(R.string.yes) : getString(R.string.no)));
         uberStatus.setText(getString(R.string.uber_foreground,
@@ -235,6 +272,20 @@ public final class MainActivity extends AppCompatActivity {
         for (int index = 0; index < count; index++) visibleEvents.append("\n").append(events.get(index));
         if (count == 0) visibleEvents.append("\n—");
         recentEvents.setText(visibleEvents.toString());
+        if (preparationContinuation.awaitingHealth()) {
+            if (readiness == MonitoringReadiness.Blocker.READY) {
+                preparationContinuation.clearAwaitingHealth();
+                recordPreparationCompleted();
+                Toast.makeText(this, R.string.prepare_completed, Toast.LENGTH_LONG).show();
+            } else if (readiness == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_ENABLED
+                    || readiness == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_CONNECTED
+                    || readiness == MonitoringReadiness.Blocker.PROCESSING_INTERRUPTED
+                    || readiness == MonitoringReadiness.Blocker.MANUAL_RECOVERY_REQUIRED) {
+                preparationContinuation.clearAwaitingHealth();
+                DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "PREPARATION_BLOCKED",
+                        "reason=health_did_not_recover; blocker=" + readiness.name());
+            }
+        }
         refreshCaptureStatus();
     }
 
@@ -278,7 +329,7 @@ public final class MainActivity extends AppCompatActivity {
         if (captureStore.startCapture()) {
             captureStore.record("MODE_STATE", DiagnosticCaptureStore.object(
                     "reason", "capture_started",
-                    "accessibility_service_connected", UberAccessibilityService.isConnected(),
+                    "accessibility_service_connected", UberAccessibilityService.isBound(),
                     "monitoring_enabled", config.monitoringEnabled(),
                     "overlay_configured", config.overlayEnabled()));
             recordCaptureSessionContext();
@@ -390,49 +441,74 @@ public final class MainActivity extends AppCompatActivity {
 
     private void prepareForTest() {
         MonitoringReadiness.Blocker readiness = currentReadiness(
-                isAccessibilityServiceEnabled(), UberAccessibilityService.isConnected());
+                isAccessibilityServiceEnabled(), UberAccessibilityService.isBound(),
+                currentServiceHealth());
         if (readiness == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_ENABLED
-                || readiness == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_CONNECTED) {
-            captureStore.record("PREPARATION_BLOCKED", DiagnosticCaptureStore.object(
+                || readiness == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_CONNECTED
+                || readiness == MonitoringReadiness.Blocker.PROCESSING_INTERRUPTED
+                || readiness == MonitoringReadiness.Blocker.MANUAL_RECOVERY_REQUIRED) {
+            var blockedDetails = DiagnosticCaptureStore.object(
                     "blocker", readiness.name(),
                     "accessibility_enabled", isAccessibilityServiceEnabled(),
-                    "accessibility_service_connected", UberAccessibilityService.isConnected()));
+                    "accessibility_service_connected", UberAccessibilityService.isBound(),
+                    "service_health", currentServiceHealth().name());
+            DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "PREPARATION_BLOCKED",
+                    blockedDetails.toString());
+            captureStore.record("PREPARATION_BLOCKED", blockedDetails);
             showAccessibilityRecovery(readiness);
+            return;
+        }
+        if (readiness == MonitoringReadiness.Blocker.SERVICE_INITIALIZING
+                || readiness == MonitoringReadiness.Blocker.SERVICE_DEGRADED
+                || readiness == MonitoringReadiness.Blocker.SERVICE_RECOVERING) {
+            String health = currentServiceHealth().name();
+            DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "PREPARATION_BLOCKED",
+                    "service_health=" + health + "; reason=internal_health_not_ready");
+            captureStore.record("PREPARATION_BLOCKED", DiagnosticCaptureStore.object(
+                    "blocker", readiness.name(), "service_health", health));
+            refreshScreen();
+            Toast.makeText(this, R.string.prepare_wait_health, Toast.LENGTH_LONG).show();
             return;
         }
         completePreparation();
     }
 
     private void showAccessibilityRecovery(MonitoringReadiness.Blocker blocker) {
-        int message = blocker == MonitoringReadiness.Blocker.ACCESSIBILITY_NOT_ENABLED
-                ? R.string.prepare_accessibility_disabled_message
-                : R.string.prepare_service_disconnected_message;
+        int message = switch (blocker) {
+            case ACCESSIBILITY_NOT_ENABLED -> R.string.prepare_accessibility_disabled_message;
+            case PROCESSING_INTERRUPTED, MANUAL_RECOVERY_REQUIRED -> R.string.prepare_processing_interrupted_message;
+            default -> R.string.prepare_service_disconnected_message;
+        };
         new MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.prepare_accessibility_title)
                 .setMessage(message)
                 .setPositiveButton(R.string.open_accessibility, (dialog, which) -> {
-                    prepareAfterAccessibilitySettings = true;
-                    accessibilityReconnectAttempts = 0;
+                    preparationContinuation.begin();
                     startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                 })
                 .setNegativeButton(android.R.string.cancel, (dialog, which) -> {
-                    prepareAfterAccessibilitySettings = false;
+                    preparationContinuation.cancel();
                     handler.removeCallbacks(accessibilityReconnectCheck);
                 })
                 .setOnCancelListener(dialog -> {
-                    prepareAfterAccessibilitySettings = false;
+                    preparationContinuation.cancel();
                     handler.removeCallbacks(accessibilityReconnectCheck);
                 })
                 .show();
     }
 
     private void completePreparation() {
-        if (!isAccessibilityServiceEnabled() || !UberAccessibilityService.isConnected()) {
+        if (!isAccessibilityServiceEnabled() || !UberAccessibilityService.isBound()
+                || currentServiceHealth() != AccessibilityServiceWatchdog.State.OPERATIONAL) {
+            DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "PREPARATION_BLOCKED",
+                    "reason=service_not_operational; service_health=" + currentServiceHealth().name());
             refreshScreen();
             return;
         }
         boolean captureWasActive = captureStore.status().active();
         if (!captureWasActive && !captureStore.startCapture()) {
+            DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "PREPARATION_BLOCKED",
+                    "reason=diagnostic_session_could_not_start");
             Toast.makeText(this, R.string.capture_start_failed, Toast.LENGTH_LONG).show();
             refreshScreen();
             return;
@@ -448,26 +524,45 @@ public final class MainActivity extends AppCompatActivity {
 
         if (!captureWasActive) recordCaptureSessionContext();
 
-        captureStore.record("PREPARATION_COMPLETED", DiagnosticCaptureStore.object(
+        preparationContinuation.awaitHealth();
+        var preparationStartedDetails = DiagnosticCaptureStore.object(
+                "monitoring_enabled", config.monitoringEnabled(),
+                "overlay_enabled", config.overlayEnabled(),
+                "diagnostic_capture_active", captureStore.status().active(),
+                "service_health", currentServiceHealth().name(),
+                "capture_strategy", config.offerCaptureStrategy().name());
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "PREPARATION_STARTED",
+                preparationStartedDetails.toString());
+        captureStore.record("PREPARATION_STARTED", preparationStartedDetails);
+        refreshScreen();
+    }
+
+    private void recordPreparationCompleted() {
+        var details = DiagnosticCaptureStore.object(
                 "accessibility_enabled", true,
-                "accessibility_service_connected", UberAccessibilityService.isConnected(),
+                "accessibility_service_connected", UberAccessibilityService.isBound(),
+                "service_health", currentServiceHealth().name(),
                 "monitoring_enabled", config.monitoringEnabled(),
                 "overlay_enabled", config.overlayEnabled(),
                 "diagnostic_capture_active", captureStore.status().active(),
                 "detailed_diagnostics_enabled", config.detailedDiagnosticsEnabled(),
                 "capture_strategy", config.offerCaptureStrategy().name(),
-                "overlay_duration_seconds", config.overlayDurationSeconds()));
-        refreshScreen();
-        if (currentReadiness(true, UberAccessibilityService.isConnected()) == MonitoringReadiness.Blocker.READY) {
-            Toast.makeText(this, R.string.prepare_completed, Toast.LENGTH_LONG).show();
-        }
+                "overlay_duration_seconds", config.overlayDurationSeconds());
+        DiagnosticLogStore.recordCritical(this, "DA_ACCESSIBILITY", "PREPARATION_COMPLETED", details.toString());
+        captureStore.record("PREPARATION_COMPLETED", details);
     }
 
     private MonitoringReadiness.Blocker currentReadiness(boolean accessibilityEnabled,
-                                                          boolean serviceConnected) {
-        return MonitoringReadiness.evaluate(accessibilityEnabled, serviceConnected,
+                                                          boolean serviceConnected,
+                                                          AccessibilityServiceWatchdog.State health) {
+        return MonitoringReadiness.evaluate(accessibilityEnabled, serviceConnected, health,
                 config.monitoringEnabled(), config.overlayEnabled(), captureStore.status().active(),
                 config.detailedDiagnosticsEnabled());
+    }
+
+    private AccessibilityServiceWatchdog.State currentServiceHealth() {
+        return isAccessibilityServiceEnabled() ? UberAccessibilityService.healthState()
+                : AccessibilityServiceWatchdog.State.DISABLED;
     }
 
     private int readinessMessage(MonitoringReadiness.Blocker blocker) {
@@ -475,10 +570,28 @@ public final class MainActivity extends AppCompatActivity {
             case READY -> R.string.prepare_status_ready;
             case ACCESSIBILITY_NOT_ENABLED -> R.string.prepare_status_accessibility_disabled;
             case ACCESSIBILITY_NOT_CONNECTED -> R.string.prepare_status_service_disconnected;
+            case SERVICE_INITIALIZING -> R.string.prepare_status_service_initializing;
+            case PROCESSING_INTERRUPTED -> R.string.prepare_status_processing_interrupted;
+            case SERVICE_DEGRADED -> R.string.prepare_status_service_degraded;
+            case SERVICE_RECOVERING -> R.string.prepare_status_service_recovering;
+            case MANUAL_RECOVERY_REQUIRED -> R.string.prepare_status_manual_recovery_required;
             case MONITORING_DISABLED -> R.string.prepare_status_monitoring_disabled;
             case OVERLAY_DISABLED -> R.string.prepare_status_overlay_disabled;
             case DIAGNOSTICS_INACTIVE -> R.string.prepare_status_diagnostics_inactive;
             case DETAILED_DIAGNOSTICS_DISABLED -> R.string.prepare_status_detailed_diagnostics_disabled;
+        };
+    }
+
+    private int healthMessage(AccessibilityServiceWatchdog.State state) {
+        return switch (state) {
+            case DISABLED -> R.string.health_disabled;
+            case DISCONNECTED -> R.string.health_disconnected;
+            case INITIALIZING -> R.string.health_initializing;
+            case OPERATIONAL -> R.string.health_operational;
+            case DEGRADED -> R.string.health_degraded;
+            case STALLED -> R.string.health_stalled;
+            case RECOVERING -> R.string.health_recovering;
+            case MANUAL_RECOVERY_REQUIRED -> R.string.health_manual_recovery_required;
         };
     }
 
@@ -504,13 +617,19 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private boolean ensureAccessibilityServiceReady() {
+        AccessibilityServiceWatchdog.State health = currentServiceHealth();
         MonitoringActivationPolicy.BlockReason reason = MonitoringActivationPolicy.evaluate(
                 isAccessibilityServiceEnabled(), UberAccessibilityService.isConnected());
-        if (reason == MonitoringActivationPolicy.BlockReason.NONE) return true;
+        if (reason == MonitoringActivationPolicy.BlockReason.NONE
+                && health == AccessibilityServiceWatchdog.State.OPERATIONAL) return true;
 
-        int message = reason == MonitoringActivationPolicy.BlockReason.SERVICE_NOT_ENABLED
+        int message = !isAccessibilityServiceEnabled()
                 ? R.string.accessibility_disabled_message
-                : R.string.accessibility_service_not_connected_message;
+                : switch (health) {
+                    case STALLED, MANUAL_RECOVERY_REQUIRED -> R.string.prepare_processing_interrupted_message;
+                    case INITIALIZING, RECOVERING, DEGRADED -> R.string.prepare_wait_health;
+                    default -> R.string.accessibility_service_not_connected_message;
+                };
         new MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.accessibility_required_title)
                 .setMessage(message)
