@@ -32,8 +32,13 @@ public final class WindowCapturePolicyTest {
                 "com.example.bank", false, true, 34));
     }
 
-    @Test public void uberWindowRemainsAuthorizedBeneathAnExternalAccessibilityOverlay() {
-        assertNull(reason(true, UBER, true, false, false, "com.example.overlay", true, false, 34));
+    @Test public void overlayAloneCannotAuthorizeUberWindowScreenshot() {
+        assertEquals("uber_not_foreground", reason(true, UBER, true, false, false,
+                "com.example.overlay", true, false, 34));
+    }
+
+    @Test public void uberForegroundEvidenceAllowsScreenshotBeneathExternalOverlay() {
+        assertNull(reason(true, UBER, true, true, false, "com.example.overlay", true, false, 34));
     }
 
     @Test public void activeUberRootAuthorizesVisibleTargetWindow() {

@@ -20,7 +20,7 @@ public final class WindowCapturePolicy {
         if (!targetWindowVisible) return "uber_window_not_visible";
         if (foreignApplicationActive) return "uber_not_foreground";
         boolean uberOwnsForeground = UBER_DRIVER_PACKAGE.equals(activeRootPackage)
-                || targetWindowActive || targetWindowFocused || externalOverlayActive;
+                || targetWindowActive || targetWindowFocused;
         return uberOwnsForeground ? null : "uber_not_foreground";
     }
 }

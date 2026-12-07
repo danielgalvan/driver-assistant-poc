@@ -17,7 +17,11 @@ public final class UberForegroundPolicyTest {
     }
 
     @Test public void thirdPartyAccessibilityOverlayCanCoexistWithUber() {
-        assertTrue(UberForegroundPolicy.isAuthorized(true, false, false, false, true, false));
+        assertTrue(UberForegroundPolicy.isAuthorized(true, true, false, false, true, false));
+    }
+
+    @Test public void overlayAloneDoesNotProveUberIsForeground() {
+        assertFalse(UberForegroundPolicy.isAuthorized(true, false, false, false, true, false));
     }
 
     @Test public void anotherForegroundApplicationBlocksEvenWithOverlay() {
