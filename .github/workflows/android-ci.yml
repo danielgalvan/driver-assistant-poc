@@ -38,6 +38,9 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --no-daemon :core:compileJava :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 
+      - name: Verify merged security manifest
+        run: python3 scripts/verify_security_manifest.py
+
       - name: Upload APK and validation reports
         if: always()
         uses: actions/upload-artifact@v6

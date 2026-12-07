@@ -34,6 +34,10 @@ public final class OcrTextRecognizer implements AutoCloseable {
             Task<Text> task = recognizer.process(InputImage.fromBitmap(bitmap, 0));
             task.addOnSuccessListener(callbackExecutor, text -> {
                 long elapsed = Math.max(0, SystemClock.elapsedRealtime() - started);
+                if (closed) {
+                    callback.onFailure("recognizer_invalidated", elapsed);
+                    return;
+                }
                 try {
                     callback.onSuccess(new Recognition(text, bitmap.getWidth(), bitmap.getHeight(), elapsed));
                 } catch (RuntimeException exception) {

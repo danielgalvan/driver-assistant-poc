@@ -1,14 +1,12 @@
 package com.driverassistant.capture;
 
-/** Runtime API split for the official AccessibilityService screenshot methods. */
+/** Runtime API split for isolated AccessibilityService window screenshots. */
 public final class ScreenshotApiPolicy {
     private ScreenshotApiPolicy() { }
 
     public static Mode modeForApi(int apiLevel) {
-        if (apiLevel < 30) return Mode.UNSUPPORTED;
-        if (apiLevel < 34) return Mode.DISPLAY_CROP_AFTER_FOREGROUND_CHECK;
-        return Mode.TARGET_UBER_WINDOW;
+        return apiLevel >= 34 ? Mode.TARGET_UBER_WINDOW : Mode.UNSUPPORTED;
     }
 
-    public enum Mode { UNSUPPORTED, DISPLAY_CROP_AFTER_FOREGROUND_CHECK, TARGET_UBER_WINDOW }
+    public enum Mode { UNSUPPORTED, TARGET_UBER_WINDOW }
 }

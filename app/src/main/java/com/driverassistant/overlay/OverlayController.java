@@ -30,6 +30,7 @@ import com.driverassistant.util.DiagnosticCaptureStore;
 import com.driverassistant.diagnostics.DiagnosticTextSanitizer;
 
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 /** Apresenta um cartão não clicável e não focalizável sobre o app monitorado. */
 public final class OverlayController {
@@ -37,6 +38,7 @@ public final class OverlayController {
     private final WindowManager windowManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ConfigRepository config;
+    private final BooleanSupplier displayAuthorized;
     private final OverlaySessionPolicy sessionPolicy = new OverlaySessionPolicy();
     private View card;
     private Runnable dismissTask;
@@ -49,10 +51,11 @@ public final class OverlayController {
     private boolean currentSimulated;
     private String currentCorrelationId;
 
-    public OverlayController(AccessibilityService service) {
+    public OverlayController(AccessibilityService service, BooleanSupplier displayAuthorized) {
         this.service = service;
         this.windowManager = (WindowManager) service.getSystemService(Context.WINDOW_SERVICE);
         this.config = new ConfigRepository(service);
+        this.displayAuthorized = displayAuthorized;
     }
 
     public void show(TripOffer offer, RideMetrics metrics, ClassificationResult classification,
@@ -123,6 +126,15 @@ public final class OverlayController {
                                   ClassificationResult classification, long sessionId, boolean simulated,
                                   long requestedAt, String correlationId) {
         try {
+            if (!displayAuthorized.getAsBoolean()) {
+                sessionPolicy.clear();
+                removeOnMainThread();
+                DiagnosticLogStore.record(service, "DA_OVERLAY", "OVERLAY_SHOW_SUPPRESSED",
+                        "reason=uber_context_not_authorized");
+                recordCapture("OVERLAY_SHOW_SUPPRESSED", offer, sessionId, simulated,
+                        "reason=uber_context_not_authorized", -1, correlationId);
+                return;
+            }
             long now = android.os.SystemClock.uptimeMillis();
             long durationMillis = config.overlayDurationSeconds() * 1000L;
             String fingerprint = displayFingerprint(offer, metrics, classification);
