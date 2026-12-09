@@ -33,10 +33,16 @@ jobs:
       - name: Install Android API 37 preview
         run: sdkmanager --channel=3 "platforms;android-37.0" "build-tools;37.0.0"
 
+      - name: Test security manifest verifier
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
       - name: Compile, test, lint, and assemble
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon :core:compileJava :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+          ./gradlew --no-daemon :core:compileJava :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:processReleaseMainManifest
+
+      - name: Verify merged security manifest
+        run: python3 scripts/verify_security_manifest.py --require-release
 
       - name: Upload APK and validation reports
         if: always()

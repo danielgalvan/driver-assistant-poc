@@ -30,6 +30,7 @@ import com.driverassistant.util.DiagnosticCaptureStore;
 import com.driverassistant.diagnostics.DiagnosticTextSanitizer;
 
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Apresenta um cartão não clicável e não focalizável sobre o app monitorado. */
 public final class OverlayController {
@@ -37,7 +38,9 @@ public final class OverlayController {
     private final WindowManager windowManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ConfigRepository config;
+    private final DisplayAuthorizer displayAuthorizer;
     private final OverlaySessionPolicy sessionPolicy = new OverlaySessionPolicy();
+    private final AtomicLong showRequestSequence = new AtomicLong();
     private View card;
     private Runnable dismissTask;
     private long dismissSessionId = Long.MIN_VALUE;
@@ -48,31 +51,44 @@ public final class OverlayController {
     private TripOffer currentOffer;
     private boolean currentSimulated;
     private String currentCorrelationId;
+    private long currentAuthorizationRevision = Long.MIN_VALUE;
+    private long currentMonitoringGeneration = Long.MIN_VALUE;
 
-    public OverlayController(AccessibilityService service) {
+    public OverlayController(AccessibilityService service, DisplayAuthorizer displayAuthorizer) {
         this.service = service;
         this.windowManager = (WindowManager) service.getSystemService(Context.WINDOW_SERVICE);
         this.config = new ConfigRepository(service);
+        this.displayAuthorizer = displayAuthorizer;
     }
 
     public void show(TripOffer offer, RideMetrics metrics, ClassificationResult classification,
                      long sessionId, boolean simulated) {
-        show(offer, metrics, classification, sessionId, simulated, null);
+        show(offer, metrics, classification, sessionId, simulated, null, Long.MIN_VALUE, Long.MIN_VALUE);
     }
 
     public void show(TripOffer offer, RideMetrics metrics, ClassificationResult classification,
                      long sessionId, boolean simulated, String correlationId) {
+        show(offer, metrics, classification, sessionId, simulated, correlationId,
+                Long.MIN_VALUE, Long.MIN_VALUE);
+    }
+
+    public void show(TripOffer offer, RideMetrics metrics, ClassificationResult classification,
+                     long sessionId, boolean simulated, String correlationId,
+                     long authorizationRevision, long monitoringGeneration) {
         recordCapture("OVERLAY_SHOW_REQUESTED", offer, sessionId, simulated,
-                "overlay_enabled=" + (config.overlayEnabled() || simulated), -1, correlationId);
+                "overlay_enabled=" + (config.overlayEnabled() || simulated), -1, correlationId,
+                authorizationRevision, monitoringGeneration);
         if (!config.overlayEnabled() && !simulated) {
             recordCapture("OVERLAY_SHOW_SUPPRESSED", offer, sessionId, simulated,
-                    "reason=overlay_disabled", -1, correlationId);
+                    "reason=overlay_disabled", -1, correlationId,
+                    authorizationRevision, monitoringGeneration);
             hide("overlay_disabled");
             return;
         }
         long requestedAt = android.os.SystemClock.uptimeMillis();
+        long requestSequence = showRequestSequence.incrementAndGet();
         handler.post(() -> showOnMainThread(offer, metrics, classification, sessionId, simulated,
-                requestedAt, correlationId));
+                requestedAt, correlationId, requestSequence, authorizationRevision, monitoringGeneration));
     }
 
     public void hide() {
@@ -80,19 +96,25 @@ public final class OverlayController {
     }
 
     public void hide(String reason) {
+        showRequestSequence.incrementAndGet();
         handler.post(() -> {
             boolean wasVisible = visible;
             long sessionId = currentSessionId;
             long shownForMillis = visibleDurationMillis();
             TripOffer offer = currentOffer;
             boolean simulated = currentSimulated;
+            String correlationId = currentCorrelationId;
+            long authorizationRevision = currentAuthorizationRevision;
+            long monitoringGeneration = currentMonitoringGeneration;
             sessionPolicy.clear();
             boolean removed = removeOnMainThread();
             if (wasVisible) {
                 recordCapture("OVERLAY_REMOVE_REQUESTED", offer, sessionId, simulated,
-                        "requested:" + safe(reason), shownForMillis);
+                        "requested:" + safe(reason), shownForMillis, correlationId,
+                        authorizationRevision, monitoringGeneration);
                 recordCapture("OVERLAY_REMOVED", offer, sessionId, simulated,
-                        safe(reason) + "; removed=" + removed, shownForMillis);
+                        safe(reason) + "; removed=" + removed, shownForMillis, correlationId,
+                        authorizationRevision, monitoringGeneration);
             }
         });
     }
@@ -105,7 +127,15 @@ public final class OverlayController {
     }
 
     private void keepAliveOnMainThread(long sessionId) {
-        if (!visible || card == null) return;
+        if (!visible || card == null || currentSessionId != sessionId) return;
+        DisplayAuthorization authorization = authorizeDisplay(sessionId, currentSimulated,
+                currentOffer, currentAuthorizationRevision);
+        if (!authorization.authorized()) {
+            removeForAuthorizationFailure(sessionId, currentOffer, currentSimulated,
+                    currentCorrelationId, currentAuthorizationRevision,
+                    authorization.monitoringGeneration(), authorization.reason());
+            return;
+        }
         long now = android.os.SystemClock.uptimeMillis();
         long durationMillis = config.overlayDurationSeconds() * 1000L;
         if (!sessionPolicy.refresh(sessionId, now, durationMillis)) return;
@@ -121,8 +151,22 @@ public final class OverlayController {
 
     private void showOnMainThread(TripOffer offer, RideMetrics metrics,
                                   ClassificationResult classification, long sessionId, boolean simulated,
-                                  long requestedAt, String correlationId) {
+                                  long requestedAt, String correlationId, long requestSequence,
+                                  long authorizationRevision, long requestedMonitoringGeneration) {
         try {
+            if (requestSequence != showRequestSequence.get()) {
+                recordCapture("OVERLAY_SHOW_SUPPRESSED", offer, sessionId, simulated,
+                        "reason=stale_show_request", -1, correlationId,
+                        authorizationRevision, requestedMonitoringGeneration);
+                return;
+            }
+            DisplayAuthorization authorization = authorizeDisplay(sessionId, simulated, offer,
+                    authorizationRevision);
+            if (!authorization.authorized()) {
+                removeForAuthorizationFailure(sessionId, offer, simulated, correlationId,
+                        authorizationRevision, authorization.monitoringGeneration(), authorization.reason());
+                return;
+            }
             long now = android.os.SystemClock.uptimeMillis();
             long durationMillis = config.overlayDurationSeconds() * 1000L;
             String fingerprint = displayFingerprint(offer, metrics, classification);
@@ -131,13 +175,18 @@ public final class OverlayController {
                 TripOffer displayedOffer = currentOffer;
                 long displayedSessionId = currentSessionId;
                 boolean displayedSimulated = currentSimulated;
+                String displayedCorrelationId = currentCorrelationId;
+                long displayedAuthorizationRevision = currentAuthorizationRevision;
+                long displayedMonitoringGeneration = currentMonitoringGeneration;
                 long shownForMillis = visibleDurationMillis();
                 boolean removed = removeOnMainThread();
                 DiagnosticLogStore.record(service, "DA_OVERLAY", "OVERLAY_EXPIRED", "session=" + sessionId);
                 recordCapture("OVERLAY_EXPIRED", displayedOffer == null ? offer : displayedOffer,
                         displayedSessionId == Long.MIN_VALUE ? sessionId : displayedSessionId,
                         displayedOffer == null ? simulated : displayedSimulated,
-                        "reason=session_expired; removed=" + removed, shownForMillis);
+                        "reason=session_expired; removed=" + removed, shownForMillis,
+                        displayedCorrelationId, displayedAuthorizationRevision,
+                        displayedMonitoringGeneration);
                 return;
             }
             if (decision == OverlaySessionPolicy.Decision.NEW_SESSION && visible) {
@@ -145,8 +194,11 @@ public final class OverlayController {
                         "reason=new_offer_session", visibleDurationMillis());
             }
             if (decision == OverlaySessionPolicy.Decision.DUPLICATE) {
+                currentAuthorizationRevision = authorizationRevision;
+                currentMonitoringGeneration = authorization.monitoringGeneration();
                 recordCapture("OVERLAY_SHOW_SUPPRESSED", offer, sessionId, simulated,
-                        "reason=duplicate", -1, correlationId);
+                        "reason=duplicate", -1, correlationId, authorizationRevision,
+                        authorization.monitoringGeneration());
                 return;
             }
             if (card == null) {
@@ -163,6 +215,17 @@ public final class OverlayController {
             currentOffer = offer;
             currentSimulated = simulated;
             currentCorrelationId = correlationId;
+            currentAuthorizationRevision = authorizationRevision;
+            currentMonitoringGeneration = authorization.monitoringGeneration();
+            DisplayAuthorization finalAuthorization = authorizeDisplay(sessionId, simulated, offer,
+                    authorizationRevision);
+            if (!finalAuthorization.authorized() || requestSequence != showRequestSequence.get()) {
+                String reason = finalAuthorization.authorized()
+                        ? "show_request_revoked_before_draw" : finalAuthorization.reason();
+                removeForAuthorizationFailure(sessionId, offer, simulated, correlationId,
+                        authorizationRevision, finalAuthorization.monitoringGeneration(), reason);
+                return;
+            }
             WindowManager.LayoutParams params = layoutParams();
             if (card.getParent() == null) windowManager.addView(card, params);
             else windowManager.updateViewLayout(card, params);
@@ -178,7 +241,8 @@ public final class OverlayController {
             recordCapture(decision == OverlaySessionPolicy.Decision.NEW_SESSION
                     ? "OVERLAY_SHOWN" : "OVERLAY_UPDATED", offer, sessionId, simulated,
                     "decision=" + decision + "; visible=" + visible + "; main_queue_ms="
-                            + Math.max(0, android.os.SystemClock.uptimeMillis() - requestedAt), -1, correlationId);
+                            + Math.max(0, android.os.SystemClock.uptimeMillis() - requestedAt), -1, correlationId,
+                    authorizationRevision, authorization.monitoringGeneration());
         } catch (RuntimeException exception) {
             DiagnosticLogStore.record(service, "DA_OVERLAY", "OVERLAY_ERROR",
                     "exception=" + exception.getClass().getSimpleName());
@@ -188,12 +252,17 @@ public final class OverlayController {
             TripOffer displayedOffer = currentOffer;
             long displayedSessionId = currentSessionId;
             boolean displayedSimulated = currentSimulated;
+            String displayedCorrelationId = currentCorrelationId;
+            long displayedAuthorizationRevision = currentAuthorizationRevision;
+            long displayedMonitoringGeneration = currentMonitoringGeneration;
             long shownForMillis = visibleDurationMillis();
             sessionPolicy.clear();
             boolean removed = removeOnMainThread();
             if (wasVisible) {
                 recordCapture("OVERLAY_REMOVED", displayedOffer, displayedSessionId, displayedSimulated,
-                        "reason=overlay_error; removed=" + removed, shownForMillis);
+                        "reason=overlay_error; removed=" + removed, shownForMillis,
+                        displayedCorrelationId, displayedAuthorizationRevision,
+                        displayedMonitoringGeneration);
             }
         }
     }
@@ -439,7 +508,63 @@ public final class OverlayController {
         currentDisplayStartedAt = 0;
         currentOffer = null;
         currentSimulated = false;
+        currentAuthorizationRevision = Long.MIN_VALUE;
+        currentMonitoringGeneration = Long.MIN_VALUE;
         return removed;
+    }
+
+    private DisplayAuthorization authorizeDisplay(long sessionId, boolean simulated, TripOffer offer,
+                                                  long authorizationRevision) {
+        if (displayAuthorizer == null) {
+            return DisplayAuthorization.denied("display_authorizer_unavailable", Long.MIN_VALUE);
+        }
+        DisplayAuthorization result = displayAuthorizer.authorize(sessionId, simulated, offer,
+                authorizationRevision);
+        return result == null
+                ? DisplayAuthorization.denied("display_authorization_unavailable", Long.MIN_VALUE) : result;
+    }
+
+    private void removeForAuthorizationFailure(long requestedSessionId, TripOffer requestedOffer,
+                                               boolean requestedSimulated, String correlationId,
+                                               long authorizationRevision, long monitoringGeneration,
+                                               String reason) {
+        TripOffer displayedOffer = currentOffer;
+        long displayedSessionId = currentSessionId;
+        boolean displayedSimulated = currentSimulated;
+        String displayedCorrelationId = currentCorrelationId;
+        long displayedAuthorizationRevision = currentAuthorizationRevision;
+        long displayedMonitoringGeneration = currentMonitoringGeneration;
+        long shownForMillis = visibleDurationMillis();
+        boolean wasVisible = visible;
+        sessionPolicy.clear();
+        boolean removed = removeOnMainThread();
+        if (wasVisible) {
+            recordCapture("OVERLAY_REMOVED", displayedOffer, displayedSessionId, displayedSimulated,
+                    "reason=authorization_revoked:" + safe(reason) + "; removed=" + removed,
+                    shownForMillis, displayedCorrelationId, displayedAuthorizationRevision,
+                    displayedMonitoringGeneration);
+        }
+        DiagnosticLogStore.record(service, "DA_OVERLAY", "OVERLAY_SHOW_SUPPRESSED",
+                "reason=" + safe(reason) + "; session=" + requestedSessionId);
+        recordCapture("OVERLAY_SHOW_SUPPRESSED", requestedOffer, requestedSessionId, requestedSimulated,
+                "reason=" + safe(reason), -1, correlationId, authorizationRevision, monitoringGeneration);
+    }
+
+    @FunctionalInterface
+    public interface DisplayAuthorizer {
+        DisplayAuthorization authorize(long sessionId, boolean simulated, TripOffer offer,
+                                      long authorizationRevision);
+    }
+
+    public record DisplayAuthorization(boolean authorized, String reason, long monitoringGeneration) {
+        public static DisplayAuthorization allow(long monitoringGeneration) {
+            return new DisplayAuthorization(true, "authorized", monitoringGeneration);
+        }
+
+        public static DisplayAuthorization denied(String reason, long monitoringGeneration) {
+            return new DisplayAuthorization(false, reason == null ? "authorization_rejected" : reason,
+                    monitoringGeneration);
+        }
     }
 
     private void scheduleDismiss(long sessionId, TripOffer offer, boolean simulated) {
@@ -453,13 +578,18 @@ public final class OverlayController {
                 TripOffer displayedOffer = currentOffer;
                 long displayedSessionId = currentSessionId;
                 boolean displayedSimulated = currentSimulated;
+                String displayedCorrelationId = currentCorrelationId;
+                long displayedAuthorizationRevision = currentAuthorizationRevision;
+                long displayedMonitoringGeneration = currentMonitoringGeneration;
                 long shownForMillis = visibleDurationMillis();
                 boolean removed = removeOnMainThread();
                 DiagnosticLogStore.record(service, "DA_OVERLAY", "OVERLAY_EXPIRED", "session=" + sessionId);
                 recordCapture("OVERLAY_EXPIRED", displayedOffer == null ? offer : displayedOffer,
                         displayedSessionId == Long.MIN_VALUE ? sessionId : displayedSessionId,
                         displayedOffer == null ? simulated : displayedSimulated,
-                        "reason=display_duration_without_fresh_offer; removed=" + removed, shownForMillis);
+                        "reason=display_duration_without_fresh_offer; removed=" + removed, shownForMillis,
+                        displayedCorrelationId, displayedAuthorizationRevision,
+                        displayedMonitoringGeneration);
             } else if (sessionPolicy.sessionId() == sessionId && visible) {
                 scheduleDismiss(sessionId, currentOffer, currentSimulated);
             }
@@ -479,11 +609,20 @@ public final class OverlayController {
 
     private void recordCapture(String kind, TripOffer offer, long sessionId, boolean simulated,
                                String reason, long visibleDurationMillis, String correlationId) {
+        recordCapture(kind, offer, sessionId, simulated, reason, visibleDurationMillis, correlationId,
+                currentAuthorizationRevision, currentMonitoringGeneration);
+    }
+
+    private void recordCapture(String kind, TripOffer offer, long sessionId, boolean simulated,
+                               String reason, long visibleDurationMillis, String correlationId,
+                               long authorizationRevision, long monitoringGeneration) {
         DiagnosticCaptureStore store = DiagnosticCaptureStore.get(service);
         if (!store.isActive()) return;
         store.record(kind, DiagnosticCaptureStore.object(
                 "correlation_id", correlationId,
                 "session_id", sessionId, "offer_session_id", sessionId,
+                "authorization_revision", authorizationRevision == Long.MIN_VALUE ? null : authorizationRevision,
+                "monitoring_generation", monitoringGeneration == Long.MIN_VALUE ? null : monitoringGeneration,
                 "simulated", simulated, "reason", reason,
                 "visible_duration_ms", visibleDurationMillis < 0 ? null : visibleDurationMillis,
                 "amount", offer == null ? null : offer.offeredAmount(),

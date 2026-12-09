@@ -53,26 +53,31 @@ As configurações usam `SharedPreferences`; o diagnóstico detalhado usa um arq
 - Google ML Kit Text Recognition `16.0.1`, modelo latino embarcado para OCR local
 - JUnit 4 para testes locais do módulo `core`
 
+## Segurança e privacidade
+
+O manifesto final, capacidades do serviço, acesso às janelas, ciclo com monitoramento desligado, dados locais, componentes mesclados e assinatura estão documentados em [SECURITY_PRIVACY.md](SECURITY_PRIVACY.md). A revisão não atribui uma causa ao aviso do Nubank e não altera a identidade do aplicativo para influenciar controles de terceiros.
+
 ## Captura visual experimental
 
-A captura visual é opcional, vem desligada por padrão e só é habilitada quando o usuário escolhe uma estratégia em **Configurações → Estratégia de captura de ofertas**. A permissão continua limitada ao `AccessibilityService` explicitamente ativado pelo usuário. O screenshot é processado em memória; nem a imagem bruta nem o texto OCR sem sanitização são persistidos. O OCR usa o modelo latino embarcado do ML Kit e funciona offline após a instalação. As permissões `INTERNET` e `ACCESS_NETWORK_STATE` declaradas por bibliotecas de transporte são removidas do manifesto final; a POC não envia imagens ou textos para servidores.
+A captura visual é opcional e só começa com monitoramento ativo, estratégia visual escolhida e uma janela Uber autorizada. No Android 14+, o serviço chama exclusivamente `takeScreenshotOfWindow()`; o sistema valida a propriedade da janela antes e depois da captura, e callbacks são descartados se a autorização expirar. A imagem é processada em memória. Nem screenshots nem texto OCR sem sanitização são persistidos. O OCR usa o modelo latino embarcado do ML Kit e funciona offline após a instalação. As permissões `INTERNET` e `ACCESS_NETWORK_STATE` declaradas por bibliotecas de transporte são removidas do manifesto final; a POC não envia imagens ou textos para servidores. No Android 10 a 13, o serviço não declara capacidade de screenshot e a estratégia visual usa somente os dados de acessibilidade disponíveis.
+
+O serviço pede eventos somente do pacote `com.ubercab.driver`. Para detectar saída do Uber e respeitar sobreposições de acessibilidade, consulta `getWindows()` e o pacote/tipo/estado das janelas; não percorre árvores de aplicativos externos. Ao registrar metadados de janelas externas, o diagnóstico grava apenas o rótulo `external`, nunca o nome do pacote ou os limites da janela.
 
 O fluxo separa as fontes em `app/.../capture` e as regras independentes do Android em `core/.../capture`: o detector agrupa linhas por proximidade relativa e evidências visuais; cada região candidata ainda passa pelo `OfferParser` estrito existente. Bônus e preços dinâmicos isolados não viram oferta. Quando as duas fontes estão ativas, só são combinadas se a identidade da oferta for compatível; divergências são registradas e não geram cartão. A máquina de estados e o `OverlayController` existentes continuam responsáveis por ciclo de vida e apresentação.
 
 | Estratégia | Comportamento |
 |---|---|
 | Somente acessibilidade | Mantém o fluxo atual e não captura screenshots; é o padrão seguro. |
-| Somente OCR | Usa eventos de janela Uber para disparar captura e extrai a oferta pela imagem. |
+| Somente OCR | Usa eventos de janela Uber para disparar captura de janela (Android 14+) e extrai a oferta pela imagem. |
 | Híbrido | Prioriza acessibilidade e tenta OCR quando a captura estrutural não é aceita. |
 | Diagnóstico comparativo | Executa acessibilidade e OCR em paralelo lógico, registra tempos, campos e divergências sem criar cartões duplicados. |
 
-As chamadas são assíncronas, serializadas e limitadas a uma captura a cada 700 ms; resultados com mais de 2,5 s ou de outra janela são descartados. A instância do reconhecedor é reutilizada e bitmaps são descartados após o OCR.
+As chamadas são assíncronas, serializadas e limitadas a uma captura a cada 700 ms; resultados com mais de 2,5 s ou de outra janela são descartados. Desativar o monitoramento limpa a fila de snapshots, invalida screenshots/OCR em andamento e fecha o reconhecedor. Um callback antigo não pode voltar a ser aceito depois que o usuário reativar o monitoramento. O Android não expõe cancelamento garantido de uma solicitação de screenshot que já foi enviada; se ela retornar depois da desativação, o buffer é descartado sem converter, reconhecer ou persistir seu conteúdo. A instância do reconhecedor é reutilizada durante a sessão autorizada e bitmaps são descartados após o OCR.
 
 | Android | Captura usada | Limitação e proteção |
 |---|---|---|
-| API 29 | Sem screenshot; acessibilidade continua disponível. | O Android não oferece as APIs oficiais usadas por esta POC. |
-| API 30–33 | `takeScreenshot()` da tela e recorte pelas bounds da janela Uber. | Exige Uber em primeiro plano. Se uma janela acessível externa intersectar a Uber, a imagem é descartada por segurança. |
-| API 34+ | `takeScreenshotOfWindow()` para a janela Uber. | Requer a janela acessível Uber e pode falhar em janelas `FLAG_SECURE`, indisponíveis ou sob limite de frequência do Android. |
+| API 29–33 | Sem screenshot; acessibilidade continua disponível. | A captura visual fica indisponível porque a API da tela inteira não garante isolamento da janela. |
+| API 34+ | `takeScreenshotOfWindow()` somente para a janela Uber. | Requer janela Uber visível e contexto em primeiro plano. Pode falhar em janelas `FLAG_SECURE`, indisponíveis ou sob limite de frequência do Android. Sobreposições de acessibilidade externas são toleradas quando a janela Uber segue autorizada; uma janela de aplicativo externo ativa bloqueia a captura. |
 
 O OCR reconhece somente o idioma latino configurado; erros de leitura, ofertas fora do padrão visual e alterações futuras no layout da Uber podem reduzir a detecção. O modo OCR não relaxa as regras de validação do parser. O app é destinado a uso sozinho como auxiliar durante jornadas na Uber. As mudanças desta revisão ainda precisam de validação física; não se declara a estabilização homologada antes desse teste.
 
@@ -161,7 +166,7 @@ adb logcat -s DA_ACCESSIBILITY DA_PARSER DA_OFFER DA_CALCULATOR DA_OVERLAY DA_CO
 
 **Exportar logs de diagnóstico** continua oferecendo o resumo curto pelo seletor de compartilhamento. Para a investigação da regressão, use a nova captura detalhada temporária na tela inicial:
 
-1. Confirme na tela inicial que o serviço de acessibilidade está conectado. **Diagnóstico**, **Monitoramento** e **Cartão configurado** aparecem como estados separados. Toque em **Iniciar diagnóstico**. Se o monitoramento estiver desligado, o app avisa que a captura e o parser rodam, mas a máquina de estados e o cartão não.
+1. Confirme na tela inicial que o serviço de acessibilidade está conectado. **Diagnóstico**, **Monitoramento** e **Cartão configurado** aparecem como estados separados. Toque em **Iniciar diagnóstico**. Se o monitoramento estiver desligado, a sessão registra somente metadados técnicos: não lê conteúdo, não executa parser/OCR, não consulta janelas periodicamente e não mostra cartão.
 2. Deixe o Driver Assistant em segundo plano e use o Uber Driver normalmente. A captura permanece no aparelho, sem USB, ADB, Android Studio, Codex ou internet.
 3. Depois do teste, volte ao Driver Assistant e toque em **Encerrar diagnóstico**.
 4. Toque em **Exportar sessão ZIP (JSON)**. O arquivo fica em `Downloads/Driver Assistant/driver-assistant-diagnostic-AAAAmmdd-HHmmss.zip`. `diagnostics.json` contém eventos cronológicos e snapshots anonimizados; `summary.json` traz um resumo separado para cada sessão de captura, com oferta completa/incompleta, fontes, divergências, rejeições, tempo até exibição e nota, duração/remoção do cartão, conexões/interrupções do serviço, tentativas e resultados de recuperação, tempo de indisponibilidade observado, tempos médios/máximos/p95, falhas, memória e descartes da fila. Cada registro tem `session_id` para distinguir sessões preservadas.

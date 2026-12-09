@@ -41,6 +41,17 @@ public final class ForegroundPollPolicyTest {
         assertEquals(350, policy.finish(true, true));
     }
 
+    @Test public void keepsPollingWhenNoUberEventsArriveAfterLeavingTheApp() {
+        ForegroundPollPolicy policy = new ForegroundPollPolicy();
+        policy.enable();
+
+        assertTrue(policy.begin());
+        assertEquals(1_500, policy.finish(false, false));
+        assertTrue("foreground poll must be schedulable without another Uber event", policy.begin());
+        assertEquals(1_500, policy.finish(false, false));
+        assertTrue(policy.begin());
+    }
+
     @Test public void accessibilityActivityRestoresFastPolling() {
         ForegroundPollPolicy policy = new ForegroundPollPolicy();
         policy.enable();
