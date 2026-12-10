@@ -216,6 +216,12 @@ A tela separa o serviço conectado, a permissão habilitada, o monitoramento, se
 
 Os limites iniciais continuam sendo R$/km vermelho abaixo de `1,40` e verde a partir de `1,80`; R$/hora vermelho abaixo de `30,00` e verde a partir de `40,00`; nota vermelha abaixo de `4,30` e verde a partir de `4,90`. Indicadores, estratégia, duração, posição e campos visíveis continuam configuráveis e persistidos localmente.
 
+### Indicador de distância até o passageiro
+
+A distância até o embarque é um quarto indicador independente, com sinal invertido em relação aos indicadores financeiros: por padrão, fica verde até `3,0 km`, amarelo acima de `3,0 km` até `5,0 km` inclusive e vermelho acima de `5,0 km`. Os dois limites e a habilitação do indicador são configuráveis em **Configurações do semáforo e cartão**; valores inválidos, negativos ou indisponíveis não recebem classificação. O indicador é ligado por padrão e não conta como indicador financeiro: sozinho, não produz uma recomendação geral conclusiva. Na estratégia **Financeiro verde**, distância verde/amarela não conta como ganho financeiro verde, mas uma distância vermelha ainda pode tornar o resultado geral vermelho; na estratégia **Pior indicador habilitado**, participa normalmente da pior sinalização.
+
+A opção **Distância até passageiro (indicador)** controla sua apresentação na grade do cartão, independentemente de **Avaliar distância até o passageiro**, que controla sua participação na classificação. A informação complementar de embarque continua configurável separadamente e mostra o tempo sem repetir a distância quando o indicador já estiver visível. Com quatro indicadores visíveis, o cartão os distribui em duas linhas; com menos indicadores, organiza os itens sem deixar espaços vazios. A distância mantém precisão visual suficiente para não arredondar um valor para outra faixa de cor. Preferências antigas sem esses novos campos carregam os limites padrão na leitura, sem apagar ou redefinir outras preferências salvas.
+
 ## GitHub Actions
 
 O workflow `.github/workflows/android-ci.yml` é executado em pushes e pull requests para `main` e `develop`. Ele valida o Gradle Wrapper, configura Java 21 e Android API 37, executa compilação do `core`, testes, Android Lint e APK debug e publica o APK e relatórios como artefatos da execução. Não há publicação na Play Store.

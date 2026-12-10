@@ -14,6 +14,11 @@ import java.util.Map;
 public final class ClassificationService {
     public ClassificationResult classify(RideMetrics metrics, Double passengerRating,
                                          ThresholdConfig config) {
+        return classify(metrics, passengerRating, null, config);
+    }
+
+    public ClassificationResult classify(RideMetrics metrics, Double passengerRating,
+                                         Double pickupDistanceKm, ThresholdConfig config) {
         ThresholdConfig safeConfig = config == null ? ThresholdConfig.defaults() : config;
         RideMetrics safeMetrics = metrics == null ? new RideMetrics(null, null, null, null) : metrics;
         Map<Indicator, IndicatorResult> results = new EnumMap<>(Indicator.class);
@@ -24,6 +29,9 @@ public final class ClassificationService {
                 safeConfig.perHourRedBelow(), safeConfig.perHourGreenFrom(), safeConfig.perHourEnabled());
         add(results, Indicator.PASSENGER_RATING, passengerRating,
                 safeConfig.ratingRedBelow(), safeConfig.ratingGreenFrom(), safeConfig.ratingEnabled());
+        addSmallerIsBetter(results, Indicator.PICKUP_DISTANCE, pickupDistanceKm,
+                safeConfig.pickupDistanceGreenUpTo(), safeConfig.pickupDistanceRedAbove(),
+                safeConfig.pickupDistanceEnabled());
 
         return overall(results, safeConfig.strategy());
     }
@@ -38,6 +46,20 @@ public final class ClassificationService {
         if (!valid(value)) return Signal.UNKNOWN;
         if (value < redBelow) return Signal.RED;
         if (value >= greenFrom) return Signal.GREEN;
+        return Signal.YELLOW;
+    }
+
+    private static void addSmallerIsBetter(Map<Indicator, IndicatorResult> results, Indicator indicator,
+                                            Double value, double greenUpTo, double redAbove,
+                                            boolean enabled) {
+        Signal signal = enabled ? smallerIsBetterSignal(value, greenUpTo, redAbove) : Signal.UNKNOWN;
+        results.put(indicator, new IndicatorResult(indicator, valid(value) ? value : null, signal, enabled));
+    }
+
+    private static Signal smallerIsBetterSignal(Double value, double greenUpTo, double redAbove) {
+        if (!valid(value)) return Signal.UNKNOWN;
+        if (value <= greenUpTo) return Signal.GREEN;
+        if (value > redAbove) return Signal.RED;
         return Signal.YELLOW;
     }
 

@@ -49,6 +49,13 @@
                 <com.google.android.material.textfield.TextInputLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="@string/green_from">
                     <com.google.android.material.textfield.TextInputEditText android:id="@+id/rating_green" style="@style/ThresholdInput" />
                 </com.google.android.material.textfield.TextInputLayout>
+                <TextView style="@style/SettingsFieldLabel" android:text="@string/pickup_distance" />
+                <com.google.android.material.textfield.TextInputLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="@string/distance_green_up_to">
+                    <com.google.android.material.textfield.TextInputEditText android:id="@+id/pickup_distance_green_up_to" style="@style/ThresholdInput" />
+                </com.google.android.material.textfield.TextInputLayout>
+                <com.google.android.material.textfield.TextInputLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="@string/distance_red_above">
+                    <com.google.android.material.textfield.TextInputEditText android:id="@+id/pickup_distance_red_above" style="@style/ThresholdInput" />
+                </com.google.android.material.textfield.TextInputLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -62,6 +69,7 @@
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/enable_per_km" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/enable_per_km" />
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/enable_per_hour" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/enable_per_hour" />
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/enable_rating" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/enable_rating" />
+                <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/enable_pickup_distance" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/enable_pickup_distance" />
                 <TextView style="@style/SettingsSectionTitle" android:text="@string/strategy_title" />
                 <Spinner android:id="@+id/classification_strategy" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="52dp" />
             </LinearLayout>
@@ -86,6 +94,7 @@
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/show_per_km" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/show_per_km" />
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/show_per_hour" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/show_per_hour" />
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/show_rating" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/show_rating" />
+                <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/show_pickup_distance_indicator" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/show_pickup_distance_indicator" />
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/show_pickup_distance" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/show_pickup_distance" />
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/show_trip_distance" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/show_trip_distance" />
                 <com.google.android.material.checkbox.MaterialCheckBox android:id="@+id/show_total_distance" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/show_total_distance" />

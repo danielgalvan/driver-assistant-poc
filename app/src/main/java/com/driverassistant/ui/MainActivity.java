@@ -648,13 +648,15 @@ public final class MainActivity extends AppCompatActivity {
                 1.50, 8.0, 4.50, 22.0);
         RideMetrics metrics = new ProfitabilityCalculator().calculate(sample);
         ClassificationResult classification = new ClassificationService().classify(
-                metrics, sample.passengerRating(), thresholds);
+                metrics, sample.passengerRating(), sample.pickupDistanceKm(), thresholds);
 
         simulationContent.removeAllViews();
         addOfferAmount(money(sample.offeredAmount()));
         addIndicatorRow(getString(R.string.offer_per_km), classification.indicators().get(Indicator.EARNINGS_PER_KM));
         addIndicatorRow(getString(R.string.offer_per_hour), classification.indicators().get(Indicator.EARNINGS_PER_HOUR));
         addIndicatorRow(getString(R.string.offer_rating), classification.indicators().get(Indicator.PASSENGER_RATING));
+        addIndicatorRow(getString(R.string.offer_pickup_distance),
+                classification.indicators().get(Indicator.PICKUP_DISTANCE));
         addMetricRow(getString(R.string.offer_total_distance), distance(metrics.totalDistanceKm()));
         addMetricRow(getString(R.string.offer_total_time), duration(metrics.totalDurationMinutes()));
         if (classification.individualOnly()) {

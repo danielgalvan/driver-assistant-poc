@@ -10,6 +10,7 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public final class ClassificationServiceTest {
@@ -105,13 +106,127 @@ public final class ClassificationServiceTest {
                 true, true, true, ClassificationStrategy.WORST_ENABLED).isValid());
     }
 
+    @Test public void pickupDistanceUsesInverseDefaultBoundaries() {
+        ThresholdConfig config = ThresholdConfig.defaults();
+        for (double value : new double[]{0.0, 0.8, 2.9, 3.0}) {
+            assertEquals(Signal.GREEN, pickup(value, config).indicators()
+                    .get(Indicator.PICKUP_DISTANCE).signal());
+        }
+        for (double value : new double[]{3.01, 4.0, 5.0}) {
+            assertEquals(Signal.YELLOW, pickup(value, config).indicators()
+                    .get(Indicator.PICKUP_DISTANCE).signal());
+        }
+        for (double value : new double[]{5.01, 8.0}) {
+            assertEquals(Signal.RED, pickup(value, config).indicators()
+                    .get(Indicator.PICKUP_DISTANCE).signal());
+        }
+    }
+
+    @Test public void invalidPickupDistanceIsUnavailable() {
+        for (Double value : new Double[]{null, -0.01, Double.NaN,
+                Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            ClassificationResult result = pickup(value, ThresholdConfig.defaults());
+            assertEquals(Signal.UNKNOWN, result.indicators().get(Indicator.PICKUP_DISTANCE).signal());
+            assertNull(result.indicators().get(Indicator.PICKUP_DISTANCE).value());
+            assertTrue(result.incomplete());
+        }
+    }
+
+    @Test public void customAndEqualPickupLimitsAreDeterministic() {
+        ThresholdConfig custom = withPickup(2.0, 4.0, true, ClassificationStrategy.WORST_ENABLED,
+                true, true, true);
+        assertEquals(Signal.GREEN, pickup(2.0, custom).indicators().get(Indicator.PICKUP_DISTANCE).signal());
+        assertEquals(Signal.YELLOW, pickup(2.01, custom).indicators().get(Indicator.PICKUP_DISTANCE).signal());
+        assertEquals(Signal.YELLOW, pickup(4.0, custom).indicators().get(Indicator.PICKUP_DISTANCE).signal());
+        assertEquals(Signal.RED, pickup(4.01, custom).indicators().get(Indicator.PICKUP_DISTANCE).signal());
+
+        ThresholdConfig equal = withPickup(3.0, 3.0, true, ClassificationStrategy.WORST_ENABLED,
+                true, true, true);
+        assertEquals(Signal.GREEN, pickup(3.0, equal).indicators().get(Indicator.PICKUP_DISTANCE).signal());
+        assertEquals(Signal.RED, pickup(3.001, equal).indicators().get(Indicator.PICKUP_DISTANCE).signal());
+    }
+
+    @Test public void invalidPickupLimitPairsAreRejected() {
+        assertFalse(withPickup(-1.0, 5.0, true, ClassificationStrategy.WORST_ENABLED,
+                true, true, true).isValid());
+        assertFalse(withPickup(3.0, Double.NaN, true, ClassificationStrategy.WORST_ENABLED,
+                true, true, true).isValid());
+        assertFalse(withPickup(5.0, 4.0, true, ClassificationStrategy.WORST_ENABLED,
+                true, true, true).isValid());
+    }
+
+    @Test public void disabledPickupIndicatorDoesNotAffectOverallOrCompleteness() {
+        ThresholdConfig config = withPickup(3.0, 5.0, false, ClassificationStrategy.WORST_ENABLED,
+                true, true, true);
+        ClassificationResult missing = pickup(null, config);
+        assertFalse(missing.indicators().get(Indicator.PICKUP_DISTANCE).enabled());
+        assertEquals(Signal.UNKNOWN, missing.indicators().get(Indicator.PICKUP_DISTANCE).signal());
+        assertEquals(Signal.GREEN, missing.overallSignal());
+        assertFalse(missing.incomplete());
+
+        ClassificationResult farPickup = pickup(20.0, config);
+        assertEquals(Signal.GREEN, farPickup.overallSignal());
+        assertFalse(farPickup.incomplete());
+    }
+
+    @Test public void worstEnabledStrategyIncludesPickupDistance() {
+        ThresholdConfig config = withPickup(3.0, 5.0, true, ClassificationStrategy.WORST_ENABLED,
+                true, true, true);
+        assertEquals(Signal.GREEN, pickup(3.0, config).overallSignal());
+        assertEquals(Signal.YELLOW, pickup(4.0, config).overallSignal());
+        assertEquals(Signal.RED, pickup(6.0, config).overallSignal());
+        assertEquals(Signal.UNKNOWN, pickup(null, config).overallSignal());
+    }
+
+    @Test public void financialGreenIgnoresGreenAndYellowPickupButRedStillWins() {
+        ThresholdConfig config = withPickup(3.0, 5.0, true, ClassificationStrategy.FINANCIAL_GREEN,
+                true, true, true);
+        assertEquals(Signal.GREEN, pickup(2.0, config).overallSignal());
+        assertEquals(Signal.GREEN, pickup(4.0, config).overallSignal());
+        assertEquals(Signal.RED, pickup(6.0, config).overallSignal());
+        assertEquals(Signal.UNKNOWN, pickup(null, config).overallSignal());
+    }
+
+    @Test public void individualOnlyReportsPickupWithoutCreatingOverallSignal() {
+        ThresholdConfig config = withPickup(3.0, 5.0, true, ClassificationStrategy.INDIVIDUAL_ONLY,
+                true, true, true);
+        ClassificationResult result = pickup(2.0, config);
+        assertTrue(result.individualOnly());
+        assertEquals(Signal.GREEN, result.indicators().get(Indicator.PICKUP_DISTANCE).signal());
+        assertEquals(Signal.UNKNOWN, result.overallSignal());
+    }
+
+    @Test public void pickupAloneDoesNotCreateOverallFinancialConclusion() {
+        ThresholdConfig config = withPickup(3.0, 5.0, true, ClassificationStrategy.WORST_ENABLED,
+                false, false, false);
+        ClassificationResult result = pickup(2.0, config);
+        assertEquals(Signal.GREEN, result.indicators().get(Indicator.PICKUP_DISTANCE).signal());
+        assertEquals(Signal.UNKNOWN, result.overallSignal());
+        assertTrue(result.incomplete());
+    }
+
+    @Test public void pickupIndicatorIsNotFinancial() {
+        assertFalse(Indicator.PICKUP_DISTANCE.isFinancial());
+    }
+
     private ClassificationResult classify(double perKm, double perHour, double rating, ThresholdConfig config) {
-        return service.classify(new RideMetrics(10.0, 60.0, perKm, perHour), rating, config);
+        return service.classify(new RideMetrics(10.0, 60.0, perKm, perHour), rating, 2.0, config);
+    }
+
+    private ClassificationResult pickup(Double pickupKm, ThresholdConfig config) {
+        return service.classify(new RideMetrics(10.0, 60.0, 2.0, 40.0), 4.9, pickupKm, config);
     }
 
     private static ThresholdConfig config(ClassificationStrategy strategy,
                                           boolean perKm, boolean perHour, boolean rating) {
         return new ThresholdConfig(1.4, 1.8, 30, 40, 4.3, 4.9,
                 perKm, perHour, rating, strategy);
+    }
+
+    private static ThresholdConfig withPickup(double greenUpTo, double redAbove, boolean pickupEnabled,
+                                              ClassificationStrategy strategy,
+                                              boolean perKm, boolean perHour, boolean rating) {
+        return new ThresholdConfig(1.4, 1.8, 30, 40, 4.3, 4.9,
+                perKm, perHour, rating, strategy, greenUpTo, redAbove, pickupEnabled);
     }
 }

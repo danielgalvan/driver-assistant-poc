@@ -58,6 +58,23 @@ public final class OfferLifecycleMachineTest {
         assertEquals(4.8, partialAfterTolerance.offer().passengerRating(), 0.0001);
     }
 
+    @Test public void pickupDistanceCanArriveInPartialUpdateAndIsRetained() {
+        OfferLifecycleMachine machine = new OfferLifecycleMachine(2_000);
+        TripOffer initial = new TripOffer(22.0, "UberX", null, null, null, 8.0, null);
+        TripOffer enriched = new TripOffer(22.0, "UberX", null, 2.7, null, null, null);
+        machine.observe(Optional.of(initial), 100);
+
+        OfferLifecycleEvent update = machine.observe(Optional.of(enriched), 200);
+        assertEquals(OfferLifecycleState.OFFER_UPDATED, update.state());
+        assertEquals(2.7, update.offer().pickupDistanceKm(), 0.0001);
+        assertEquals(8.0, update.offer().tripDistanceKm(), 0.0001);
+
+        TripOffer laterPartial = new TripOffer(22.0, "UberX", null, null, null, null, null);
+        OfferLifecycleEvent repeated = machine.observe(Optional.of(laterPartial), 300);
+        assertFalse(repeated.transitioned());
+        assertEquals(2.7, repeated.offer().pickupDistanceKm(), 0.0001);
+    }
+
     @Test public void ocrAmountChangeNeedsTwoConsistentObservations() {
         OfferLifecycleMachine machine = new OfferLifecycleMachine(2_000);
         TripOffer original = offer(22.0);

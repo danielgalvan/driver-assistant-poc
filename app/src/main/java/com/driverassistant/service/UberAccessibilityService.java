@@ -24,7 +24,9 @@ import com.driverassistant.capture.UberForegroundPolicy;
 import com.driverassistant.calculator.ClassificationService;
 import com.driverassistant.calculator.ProfitabilityCalculator;
 import com.driverassistant.config.ConfigRepository;
+import com.driverassistant.config.ThresholdConfig;
 import com.driverassistant.domain.ClassificationResult;
+import com.driverassistant.domain.Indicator;
 import com.driverassistant.domain.RideMetrics;
 import com.driverassistant.domain.TripOffer;
 import com.driverassistant.lifecycle.OfferLifecycleEvent;
@@ -1788,8 +1790,9 @@ public final class UberAccessibilityService extends AccessibilityService {
 
         TripOffer offer = transition.offer();
         RideMetrics metrics = calculator.calculate(offer);
+        var thresholds = config.loadThresholds();
         ClassificationResult classification = classificationService.classify(
-                metrics, offer.passengerRating(), config.loadThresholds());
+                metrics, offer.passengerRating(), offer.pickupDistanceKm(), thresholds);
         revoked = rejectIfMonitoringAuthorizationRevoked(authorizationToken, "before_overlay_request");
         if (revoked != null) return revoked;
         activeOfferSnapshot = offer;
@@ -1805,8 +1808,10 @@ public final class UberAccessibilityService extends AccessibilityService {
         long authorizationRevision = authorizeActiveOfferForOverlay(authorizationToken,
                 transition.sessionId(), offer, activeOfferEvidence, windowId);
         DiagnosticLogStore.record(this, "DA_CALCULATOR", "CLASSIFIED",
-                "overall=" + classification.overallSignal() + "; incomplete=" + classification.incomplete());
-        recordOfferClassification(offer, transition.sessionId(), snapshotOrigin, metrics, classification);
+                "overall=" + classification.overallSignal() + "; incomplete=" + classification.incomplete()
+                        + "; pickup_distance="
+                        + classification.indicators().get(Indicator.PICKUP_DISTANCE).signal());
+        recordOfferClassification(offer, transition.sessionId(), snapshotOrigin, metrics, classification, thresholds);
         if (overlay == null) overlay = createOverlayController();
         simulationEpoch++;
         long overlayRequestedAt = SystemClock.elapsedRealtime();
@@ -2260,7 +2265,8 @@ public final class UberAccessibilityService extends AccessibilityService {
     }
 
     private void recordOfferClassification(TripOffer offer, long offerSessionId, String source,
-                                           RideMetrics metrics, ClassificationResult classification) {
+                                           RideMetrics metrics, ClassificationResult classification,
+                                           ThresholdConfig thresholds) {
         if (captureStore == null || !captureStore.isActive()) return;
         JSONObject indicators = new JSONObject();
         for (Map.Entry<com.driverassistant.domain.Indicator, com.driverassistant.domain.IndicatorResult> entry
@@ -2276,6 +2282,11 @@ public final class UberAccessibilityService extends AccessibilityService {
                 "overall_signal", classification.overallSignal().name(),
                 "incomplete", classification.incomplete(), "individual_only", classification.individualOnly(),
                 "amount", offer.offeredAmount(), "rating", offer.passengerRating(),
+                "pickup_distance_km", offer.pickupDistanceKm(),
+                "pickup_distance_thresholds", DiagnosticCaptureStore.object(
+                        "green_up_to_km", thresholds.pickupDistanceGreenUpTo(),
+                        "red_above_km", thresholds.pickupDistanceRedAbove(),
+                        "enabled", thresholds.pickupDistanceEnabled()),
                 "total_km", metrics.totalDistanceKm(), "total_minutes", metrics.totalDurationMinutes(),
                 "indicators", indicators));
     }
@@ -2650,7 +2661,9 @@ public final class UberAccessibilityService extends AccessibilityService {
                         + pageContextTracker.effective(SystemClock.elapsedRealtime()).name()
                         + "; simulation_only=true");
         RideMetrics metrics = calculator.calculate(offer);
-        ClassificationResult classification = classificationService.classify(metrics, offer.passengerRating(), config.loadThresholds());
+        var thresholds = config.loadThresholds();
+        ClassificationResult classification = classificationService.classify(
+                metrics, offer.passengerRating(), offer.pickupDistanceKm(), thresholds);
         overlay.show(offer, metrics, classification, session, true, "simulation:" + session,
                 epoch, monitoringCaptureGate.tokenIfEnabled());
     }
@@ -2684,8 +2697,9 @@ public final class UberAccessibilityService extends AccessibilityService {
                 return;
             }
             RideMetrics metrics = calculator.calculate(offer);
+            var thresholds = config.loadThresholds();
             ClassificationResult classification = classificationService.classify(
-                    metrics, offer.passengerRating(), config.loadThresholds());
+                    metrics, offer.passengerRating(), offer.pickupDistanceKm(), thresholds);
             overlay.show(offer, metrics, classification, lifecycle.sessionId(), false, correlation,
                     authorizationRevision, monitoringGeneration);
             if (captureStore != null && captureStore.isActive()) {

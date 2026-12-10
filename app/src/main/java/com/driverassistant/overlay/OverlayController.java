@@ -10,7 +10,9 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.ContextThemeWrapper;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.google.android.material.card.MaterialCardView;
@@ -280,15 +282,20 @@ public final class OverlayController {
         setIndicatorMetric(root, R.id.overlay_per_km_item, R.id.overlay_per_km,
                 R.id.overlay_per_km_bar, service.getString(R.string.offer_per_km),
                 indicator(classification, Indicator.EARNINGS_PER_KM),
-                config.showPerKm() && thresholds.perKmEnabled());
+                config.showPerKm() && thresholds.perKmEnabled(), thresholds);
         setIndicatorMetric(root, R.id.overlay_per_hour_item, R.id.overlay_per_hour,
                 R.id.overlay_per_hour_bar, service.getString(R.string.offer_per_hour),
                 indicator(classification, Indicator.EARNINGS_PER_HOUR),
-                config.showPerHour() && thresholds.perHourEnabled());
+                config.showPerHour() && thresholds.perHourEnabled(), thresholds);
         setIndicatorMetric(root, R.id.overlay_rating_item, R.id.overlay_rating,
                 R.id.overlay_rating_bar, service.getString(R.string.offer_rating),
                 indicator(classification, Indicator.PASSENGER_RATING),
-                config.showRating() && thresholds.ratingEnabled());
+                config.showRating() && thresholds.ratingEnabled(), thresholds);
+        setIndicatorMetric(root, R.id.overlay_pickup_distance_item, R.id.overlay_pickup_distance_value,
+                R.id.overlay_pickup_distance_bar, service.getString(R.string.pickup_distance),
+                indicator(classification, Indicator.PICKUP_DISTANCE),
+                config.showPickupDistanceIndicator(), thresholds);
+        arrangeIndicatorRows(root);
 
         Signal overallSignal = Signal.UNKNOWN;
         String overallLabel = "INCOMPLETO";
@@ -323,8 +330,16 @@ public final class OverlayController {
                 money(offer == null ? null : offer.offeredAmount()), config.showAmount());
         setOptional(root, R.id.overlay_category, service.getString(R.string.offer_category),
                 offer == null ? null : offer.category(), showCategory);
-        setOptional(root, R.id.overlay_pickup_distance, service.getString(R.string.offer_pickup_distance),
-                travelMetric(offer == null ? null : offer.pickupDistanceKm(), offer == null ? null : offer.pickupEtaMinutes()), showPickup);
+        Double pickupDistance = offer == null ? null : offer.pickupDistanceKm();
+        Double pickupEta = offer == null ? null : offer.pickupEtaMinutes();
+        boolean pickupDistanceShownAsIndicator = config.showPickupDistanceIndicator();
+        String pickupDetailsLabel = pickupDistanceShownAsIndicator
+                ? service.getString(R.string.offer_pickup_time)
+                : service.getString(R.string.offer_pickup_distance);
+        String pickupDetailsValue = pickupDistanceShownAsIndicator
+                ? travelMetric(null, pickupEta) : travelMetric(pickupDistance, pickupEta);
+        setOptional(root, R.id.overlay_pickup_distance, pickupDetailsLabel,
+                pickupDetailsValue, showPickup);
         setOptional(root, R.id.overlay_trip_distance, service.getString(R.string.offer_trip_distance),
                 travelMetric(offer == null ? null : offer.tripDistanceKm(), offer == null ? null : offer.tripDurationMinutes()), showTrip);
         root.findViewById(R.id.overlay_details).setVisibility(
@@ -332,15 +347,16 @@ public final class OverlayController {
     }
 
     private void setIndicatorMetric(View root, int itemId, int valueId, int barId,
-                                   String label, IndicatorResult result, boolean visible) {
+                                   String label, IndicatorResult result, boolean visible,
+                                   ThresholdConfig thresholds) {
         View item = root.findViewById(itemId);
         if (!visible) {
             item.setVisibility(View.GONE);
             return;
         }
         item.setVisibility(View.VISIBLE);
-        boolean available = result != null && result.enabled() && result.value() != null;
-        String value = available ? indicatorValue(result) : "—";
+        boolean available = result != null && result.value() != null;
+        String value = available ? indicatorValue(result, thresholds) : "—";
         Signal signal = result == null || !result.enabled() ? Signal.UNKNOWN : result.signal();
         TextView valueView = root.findViewById(valueId);
         valueView.setText(value);
@@ -348,6 +364,47 @@ public final class OverlayController {
         View bar = root.findViewById(barId);
         bar.setBackgroundTintList(ColorStateList.valueOf(color(signal)));
         item.setContentDescription(label + ": " + value + ", " + signalName(signal));
+    }
+
+    private void arrangeIndicatorRows(View root) {
+        LinearLayout metrics = root.findViewById(R.id.overlay_metrics_row);
+        LinearLayout firstRow = root.findViewById(R.id.overlay_metrics_first_row);
+        LinearLayout secondRow = root.findViewById(R.id.overlay_metrics_second_row);
+        View[] items = {
+                root.findViewById(R.id.overlay_per_km_item),
+                root.findViewById(R.id.overlay_per_hour_item),
+                root.findViewById(R.id.overlay_rating_item),
+                root.findViewById(R.id.overlay_pickup_distance_item)
+        };
+        firstRow.removeAllViews();
+        secondRow.removeAllViews();
+
+        java.util.ArrayList<View> visibleItems = new java.util.ArrayList<>(items.length);
+        for (View item : items) {
+            if (item.getVisibility() == View.VISIBLE) visibleItems.add(item);
+        }
+        if (visibleItems.size() == 4) {
+            addMetricItems(firstRow, visibleItems.subList(0, 2));
+            addMetricItems(secondRow, visibleItems.subList(2, 4));
+            secondRow.setVisibility(View.VISIBLE);
+        } else {
+            addMetricItems(firstRow, visibleItems);
+            secondRow.setVisibility(View.GONE);
+        }
+        metrics.setVisibility(visibleItems.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void addMetricItems(LinearLayout row, java.util.List<View> items) {
+        for (int index = 0; index < items.size(); index++) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (index < items.size() - 1) params.setMarginEnd(dp(8));
+            View item = items.get(index);
+            ViewGroup oldParent = (ViewGroup) item.getParent();
+            if (oldParent != null) oldParent.removeView(item);
+            item.setLayoutParams(params);
+            row.addView(item);
+        }
     }
 
     private void setOptional(View root, int id, String label, String value, boolean visible) {
@@ -397,8 +454,24 @@ public final class OverlayController {
         return valid(value) ? String.format(Locale.forLanguageTag("pt-BR"), "R$ %.2f", value) : "—";
     }
 
-    private static String indicatorValue(IndicatorResult result) {
+    private static String indicatorValue(IndicatorResult result, ThresholdConfig thresholds) {
+        if (result.indicator() == Indicator.PICKUP_DISTANCE) {
+            double value = result.value();
+            if (result.enabled() && thresholds != null) {
+                double rounded = Math.round(value * 10.0) / 10.0;
+                if (pickupDistanceSignal(value, thresholds) != pickupDistanceSignal(rounded, thresholds)) {
+                    return String.format(Locale.forLanguageTag("pt-BR"), "%.2f km", value);
+                }
+            }
+            return String.format(Locale.forLanguageTag("pt-BR"), "%.1f km", value);
+        }
         return String.format(Locale.forLanguageTag("pt-BR"), "%.2f", result.value());
+    }
+
+    private static Signal pickupDistanceSignal(double value, ThresholdConfig thresholds) {
+        if (value <= thresholds.pickupDistanceGreenUpTo()) return Signal.GREEN;
+        if (value > thresholds.pickupDistanceRedAbove()) return Signal.RED;
+        return Signal.YELLOW;
     }
 
     private static boolean valid(Double value) { return value != null && Double.isFinite(value); }
@@ -646,12 +719,19 @@ public final class OverlayController {
     private static String displayFingerprint(TripOffer offer, RideMetrics metrics,
                                              ClassificationResult classification) {
         if (offer == null) return "empty";
-        return String.valueOf(offer.offeredAmount()) + '|' + offer.category() + '|'
+        StringBuilder fingerprint = new StringBuilder(String.valueOf(offer.offeredAmount()) + '|' + offer.category() + '|'
                 + offer.passengerRating() + '|' + offer.pickupDistanceKm() + '|'
                 + offer.pickupEtaMinutes() + '|' + offer.tripDistanceKm() + '|'
                 + offer.tripDurationMinutes() + '|' + (metrics == null ? "" : metrics.totalDistanceKm()) + '|'
                 + (metrics == null ? "" : metrics.totalDurationMinutes()) + '|'
                 + (classification == null ? "" : classification.overallSignal()) + '|'
-                + (classification != null && classification.incomplete());
+                + (classification != null && classification.incomplete()));
+        if (classification != null) {
+            classification.indicators().forEach((indicator, result) -> fingerprint.append('|')
+                    .append(indicator.name()).append(':').append(result.enabled()).append(':')
+                    .append(result.signal()).append(':').append(result.value()));
+            fingerprint.append('|').append(classification.individualOnly());
+        }
+        return fingerprint.toString();
     }
 }

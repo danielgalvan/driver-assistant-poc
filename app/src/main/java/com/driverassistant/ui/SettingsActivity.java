@@ -27,11 +27,14 @@ public final class SettingsActivity extends AppCompatActivity {
     private TextInputEditText perHourGreen;
     private TextInputEditText ratingRed;
     private TextInputEditText ratingGreen;
+    private TextInputEditText pickupDistanceGreenUpTo;
+    private TextInputEditText pickupDistanceRedAbove;
     private TextInputEditText overlayDuration;
     private TextInputEditText disappearanceTolerance;
     private MaterialCheckBox perKmEnabled;
     private MaterialCheckBox perHourEnabled;
     private MaterialCheckBox ratingEnabled;
+    private MaterialCheckBox pickupDistanceEnabled;
     private MaterialCheckBox overlayEnabled;
     private MaterialCheckBox showAmount;
     private MaterialCheckBox detailedDiagnostics;
@@ -40,6 +43,7 @@ public final class SettingsActivity extends AppCompatActivity {
     private MaterialCheckBox showPerHour;
     private MaterialCheckBox showRating;
     private MaterialCheckBox showPickupDistance;
+    private MaterialCheckBox showPickupDistanceIndicator;
     private MaterialCheckBox showTripDistance;
     private MaterialCheckBox showTotalDistance;
     private MaterialCheckBox showTotalTime;
@@ -65,11 +69,14 @@ public final class SettingsActivity extends AppCompatActivity {
         perHourGreen = findViewById(R.id.per_hour_green);
         ratingRed = findViewById(R.id.rating_red);
         ratingGreen = findViewById(R.id.rating_green);
+        pickupDistanceGreenUpTo = findViewById(R.id.pickup_distance_green_up_to);
+        pickupDistanceRedAbove = findViewById(R.id.pickup_distance_red_above);
         overlayDuration = findViewById(R.id.overlay_duration);
         disappearanceTolerance = findViewById(R.id.disappearance_tolerance);
         perKmEnabled = findViewById(R.id.enable_per_km);
         perHourEnabled = findViewById(R.id.enable_per_hour);
         ratingEnabled = findViewById(R.id.enable_rating);
+        pickupDistanceEnabled = findViewById(R.id.enable_pickup_distance);
         overlayEnabled = findViewById(R.id.overlay_enabled);
         showAmount = findViewById(R.id.show_amount);
         detailedDiagnostics = findViewById(R.id.detailed_diagnostics);
@@ -78,6 +85,7 @@ public final class SettingsActivity extends AppCompatActivity {
         showPerHour = findViewById(R.id.show_per_hour);
         showRating = findViewById(R.id.show_rating);
         showPickupDistance = findViewById(R.id.show_pickup_distance);
+        showPickupDistanceIndicator = findViewById(R.id.show_pickup_distance_indicator);
         showTripDistance = findViewById(R.id.show_trip_distance);
         showTotalDistance = findViewById(R.id.show_total_distance);
         showTotalTime = findViewById(R.id.show_total_time);
@@ -108,9 +116,12 @@ public final class SettingsActivity extends AppCompatActivity {
         perHourGreen.setText(decimal(thresholds.perHourGreenFrom()));
         ratingRed.setText(decimal(thresholds.ratingRedBelow()));
         ratingGreen.setText(decimal(thresholds.ratingGreenFrom()));
+        pickupDistanceGreenUpTo.setText(decimal(thresholds.pickupDistanceGreenUpTo()));
+        pickupDistanceRedAbove.setText(decimal(thresholds.pickupDistanceRedAbove()));
         perKmEnabled.setChecked(thresholds.perKmEnabled());
         perHourEnabled.setChecked(thresholds.perHourEnabled());
         ratingEnabled.setChecked(thresholds.ratingEnabled());
+        pickupDistanceEnabled.setChecked(thresholds.pickupDistanceEnabled());
         strategySpinner.setSelection(thresholds.strategy().ordinal());
 
         overlayEnabled.setChecked(config.overlayEnabled());
@@ -123,6 +134,7 @@ public final class SettingsActivity extends AppCompatActivity {
         showPerHour.setChecked(config.showPerHour());
         showRating.setChecked(config.showRating());
         showPickupDistance.setChecked(config.showPickupDistance());
+        showPickupDistanceIndicator.setChecked(config.showPickupDistanceIndicator());
         showTripDistance.setChecked(config.showTripDistance());
         showTotalDistance.setChecked(config.showTotalDistance());
         showTotalTime.setChecked(config.showTotalTime());
@@ -138,10 +150,13 @@ public final class SettingsActivity extends AppCompatActivity {
         Double hourGreen = number(perHourGreen);
         Double ratingMin = number(ratingRed);
         Double ratingMax = number(ratingGreen);
+        Double pickupDistanceGreenLimit = number(pickupDistanceGreenUpTo);
+        Double pickupDistanceRedLimit = number(pickupDistanceRedAbove);
         Integer seconds = integer(overlayDuration);
         Integer tolerance = integer(disappearanceTolerance);
         if (kmRed == null || kmGreen == null || hourRed == null || hourGreen == null
-                || ratingMin == null || ratingMax == null || seconds == null || tolerance == null) {
+                || ratingMin == null || ratingMax == null || pickupDistanceGreenLimit == null
+                || pickupDistanceRedLimit == null || seconds == null || tolerance == null) {
             showInvalid();
             return;
         }
@@ -151,7 +166,8 @@ public final class SettingsActivity extends AppCompatActivity {
                 Math.min(strategySpinner.getSelectedItemPosition(), strategies.length - 1))];
         ThresholdConfig thresholds = new ThresholdConfig(kmRed, kmGreen, hourRed, hourGreen,
                 ratingMin, ratingMax, perKmEnabled.isChecked(), perHourEnabled.isChecked(),
-                ratingEnabled.isChecked(), selectedStrategy);
+                ratingEnabled.isChecked(), selectedStrategy, pickupDistanceGreenLimit,
+                pickupDistanceRedLimit, pickupDistanceEnabled.isChecked());
         if (ratingMin > 5 || ratingMax > 5 || seconds < 1 || seconds > 120
                 || tolerance < 250 || tolerance > 10_000 || !thresholds.isValid()) {
             showInvalid();
@@ -165,6 +181,7 @@ public final class SettingsActivity extends AppCompatActivity {
         String position = POSITIONS[Math.max(0, Math.min(positionSpinner.getSelectedItemPosition(), POSITIONS.length - 1))];
         boolean overlaySaved = config.saveOverlaySettings(overlayEnabled.isChecked(), seconds, position,
                 showAmount.isChecked(), showCategory.isChecked(), showRating.isChecked(), showPickupDistance.isChecked(),
+                showPickupDistanceIndicator.isChecked(),
                 showTripDistance.isChecked(), showTotalDistance.isChecked(), showTotalTime.isChecked(),
                 showPerKm.isChecked(), showPerHour.isChecked(), showOverall.isChecked(), tolerance);
         if (!overlaySaved) {

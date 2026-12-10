@@ -18,12 +18,20 @@ public final class ConfigRepository {
     private static final String PER_KM_ENABLED = "per_km_enabled";
     private static final String PER_HOUR_ENABLED = "per_hour_enabled";
     private static final String RATING_ENABLED = "rating_enabled";
+    private static final String PICKUP_DISTANCE_GREEN_UP_TO = "pickup_distance_green_up_to";
+    private static final String PICKUP_DISTANCE_RED_ABOVE = "pickup_distance_red_above";
+    private static final String PICKUP_DISTANCE_ENABLED = "pickup_distance_enabled";
+    private static final String SHOW_PICKUP_DISTANCE_INDICATOR = "show_pickup_distance_indicator";
     private static final String STRATEGY = "strategy";
 
     private final SharedPreferences preferences;
 
     public ConfigRepository(Context context) {
-        preferences = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        this(context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE));
+    }
+
+    ConfigRepository(SharedPreferences preferences) {
+        this.preferences = preferences;
     }
 
     public ThresholdConfig loadThresholds() {
@@ -45,7 +53,10 @@ public final class ConfigRepository {
                 preferences.getBoolean(PER_KM_ENABLED, defaults.perKmEnabled()),
                 preferences.getBoolean(PER_HOUR_ENABLED, defaults.perHourEnabled()),
                 preferences.getBoolean(RATING_ENABLED, defaults.ratingEnabled()),
-                strategy);
+                strategy,
+                number(PICKUP_DISTANCE_GREEN_UP_TO, defaults.pickupDistanceGreenUpTo()),
+                number(PICKUP_DISTANCE_RED_ABOVE, defaults.pickupDistanceRedAbove()),
+                preferences.getBoolean(PICKUP_DISTANCE_ENABLED, defaults.pickupDistanceEnabled()));
     }
 
     public boolean saveThresholds(ThresholdConfig config) {
@@ -60,6 +71,11 @@ public final class ConfigRepository {
                 .putBoolean(PER_KM_ENABLED, config.perKmEnabled())
                 .putBoolean(PER_HOUR_ENABLED, config.perHourEnabled())
                 .putBoolean(RATING_ENABLED, config.ratingEnabled())
+                .putString(PICKUP_DISTANCE_GREEN_UP_TO,
+                        Double.toString(config.pickupDistanceGreenUpTo()))
+                .putString(PICKUP_DISTANCE_RED_ABOVE,
+                        Double.toString(config.pickupDistanceRedAbove()))
+                .putBoolean(PICKUP_DISTANCE_ENABLED, config.pickupDistanceEnabled())
                 .putString(STRATEGY, config.strategy().name())
                 .apply();
         return true;
@@ -83,6 +99,9 @@ public final class ConfigRepository {
     public boolean showPerHour() { return preferences.getBoolean("show_per_hour", true); }
     public boolean showOverall() { return preferences.getBoolean("show_overall", true); }
     public boolean showPickupDistance() { return preferences.getBoolean("show_pickup_distance", false); }
+    public boolean showPickupDistanceIndicator() {
+        return preferences.getBoolean(SHOW_PICKUP_DISTANCE_INDICATOR, true);
+    }
     public boolean showTripDistance() { return preferences.getBoolean("show_trip_distance", false); }
     public boolean showTotalDistance() { return preferences.getBoolean("show_total_distance", true); }
     public boolean showTotalTime() { return preferences.getBoolean("show_total_time", true); }
@@ -106,6 +125,7 @@ public final class ConfigRepository {
 
     public boolean saveOverlaySettings(boolean enabled, int durationSeconds, String position,
                                        boolean amount, boolean category, boolean rating, boolean pickupDistance,
+                                       boolean pickupDistanceIndicator,
                                        boolean tripDistance, boolean totalDistance, boolean totalTime,
                                        boolean perKm, boolean perHour, boolean overall,
                                        long disappearanceToleranceMillis) {
@@ -122,6 +142,7 @@ public final class ConfigRepository {
                 .putBoolean("show_per_hour", perHour)
                 .putBoolean("show_overall", overall)
                 .putBoolean("show_pickup_distance", pickupDistance)
+                .putBoolean(SHOW_PICKUP_DISTANCE_INDICATOR, pickupDistanceIndicator)
                 .putBoolean("show_trip_distance", tripDistance)
                 .putBoolean("show_total_distance", totalDistance)
                 .putBoolean("show_total_time", totalTime)

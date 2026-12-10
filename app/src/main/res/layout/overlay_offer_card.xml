@@ -78,8 +78,14 @@
                 android:id="@+id/overlay_metrics_row"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:orientation="vertical">
+
+                <LinearLayout
+                    android:id="@+id/overlay_metrics_first_row"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
 
                 <LinearLayout
                     android:id="@+id/overlay_per_km_item"
@@ -205,6 +211,60 @@
                         android:autoSizeStepGranularity="1sp"
                             android:textStyle="bold" />
                     </LinearLayout>
+                </LinearLayout>
+
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/overlay_metrics_second_row"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                <LinearLayout
+                    android:id="@+id/overlay_pickup_distance_item"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+                    <TextView
+                        android:id="@+id/overlay_pickup_distance_label"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:singleLine="true"
+                        android:text="@string/offer_pickup_distance"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="10sp" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+                        <View
+                            android:id="@+id/overlay_pickup_distance_bar"
+                            android:layout_width="4dp"
+                            android:layout_height="30dp"
+                            android:background="@color/signal_unknown" />
+                        <TextView
+                            android:id="@+id/overlay_pickup_distance_value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="5dp"
+                            android:singleLine="true"
+                            android:text="@string/metric_placeholder"
+                            android:textColor="@color/ink"
+                            android:textSize="22sp"
+                            android:autoSizeTextType="uniform"
+                            android:autoSizeMinTextSize="13sp"
+                            android:autoSizeMaxTextSize="22sp"
+                            android:autoSizeStepGranularity="1sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
 
